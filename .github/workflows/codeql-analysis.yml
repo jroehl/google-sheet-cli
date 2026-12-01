@@ -49,4 +49,4 @@ jobs:
 
       # This was still on v1, which GitHub retired; the analysis has not been running.
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@6f5948dfacef28e207b48d0905cf90c03365536d # v3.37.9
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
