@@ -201,6 +201,67 @@ describe('write retries (#467)', () => {
     expect(sheetTitles()).to.deep.equal([SHEET, 'Kept']);
   });
 
+  it('fails a remove applied before a 503 when the check that follows cannot reach the spreadsheet', async () => {
+    // Whether the first attempt removed the sheet is unknown without that read, so this must not
+    // report success.
+    fake.addSpreadsheet(SPREADSHEET_ID, 'Retry spreadsheet', [{ title: SHEET }, { title: 'Doomed' }]);
+    // the lookup before the write succeeds; only the read after the refused replay fails
+    const doomed = await gsheet.getWorksheet('Doomed');
+    gsheet.getWorksheet = async () => doomed;
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
+    fake.failRequests(Infinity, { method: 'GET', path: /^\/v4\/spreadsheets\/[^/:]+$/, status: 503 });
+
+    const { error } = await run(() => gsheet.removeWorksheet('Doomed'));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.status).to.equal(503);
+    expect(sheetTitles()).to.deep.equal([SHEET]);
+  });
+
+  it('grows the grid twice and still writes the data in place when google applied the sizing before its 503', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
+
+    const { error } = await run(() => gsheet.updateData([['past the grid']], { worksheetTitle: SHEET, minRow: 12, minCol: 1 }));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(fake.cell(SPREADSHEET_ID, SHEET, 'A12')).to.equal('past the grid');
+    expect(fake.cell(SPREADSHEET_ID, SHEET, 'A13')).to.equal('');
+    // the replayed appendDimension adds its rows a second time: spare rows, nothing moved
+    expect(fake.worksheet(SPREADSHEET_ID, SHEET).rowCount).to.equal(14);
+  });
+
+  it('writes when google grew the grid before its 503 and refused the replay, as it does near the size limit', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 400 });
+
+    const { error } = await run(() => gsheet.updateData([['past the grid']], { worksheetTitle: SHEET, minRow: 12, minCol: 1 }));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(fake.cell(SPREADSHEET_ID, SHEET, 'A12')).to.equal('past the grid');
+    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'POST batchUpdate', 'GET call', 'PUT call']);
+  });
+
+  it('still fails a grid sizing refused after a 503 that did not grow the grid', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 400 });
+
+    const { error } = await run(() => gsheet.updateData([['past the grid']], { worksheetTitle: SHEET, minRow: 12, minCol: 1 }));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.status).to.equal(400);
+    expect(fake.cell(SPREADSHEET_ID, SHEET, 'A12')).to.equal('');
+    expect(attempts()).to.not.include('PUT call');
+  });
+
+  it('renames a worksheet when google applied the rename and then answered 500', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 500, apply: true });
+
+    const { error } = await run(() => gsheet.renameWorksheet(SHEET, 'Renamed'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(sheetTitles()).to.deep.equal(['Renamed']);
+  });
+
   it('still reports a real name clash that a quota retry ran into', async () => {
     // A 429 is a rejection, so the replay's "already exists" means the sheet was there before.
     fake.failRequests(1, { path: BATCH_UPDATE, status: 429 });

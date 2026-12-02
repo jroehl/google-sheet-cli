@@ -75,9 +75,9 @@ const QUOTA_BACKOFF_MS = [3_000, 12_000, 48_000];
  * Retry settings handed to every request the client makes.
  *
  * `retryBackoff` is the only thing set, and it replaces nothing but the length of the wait.
- * gaxios keeps deciding *whether* to retry - the same statuses, the same methods, the same three
- * retries - so no request that fails today starts being retried, and a request that succeeds
- * never reaches any of this. A rejection that is not a 429 keeps gaxios' own delay.
+ * For every request that does not pass its own options, gaxios keeps deciding *whether* to retry -
+ * the same statuses, the same methods, the same three retries - and a request that succeeds never
+ * reaches any of this. A rejection that is not a 429 keeps gaxios' own delay.
  *
  * gaxios only retries GET, HEAD, PUT, OPTIONS and DELETE, so this alone covers `spreadsheets.get`
  * and `values.update` but no POST. The `batchUpdate` calls opt in one by one with
@@ -136,11 +136,12 @@ const BATCH_UPDATE_RETRY = {
  * 400 for an operation that may have happened. Knowing a 5xx came first lets the caller say so,
  * or check the outcome where the spreadsheet can tell.
  *
- * `appendDimension` is the exception that is not caught: its replay succeeds and grows the grid
- * a second time. That leaves spare rows or columns and no data out of place, and replacing it with
- * an absolute size would change the requests test/grid-growth.test.ts pins.
+ * A replayed `appendDimension` usually succeeds and grows the grid a second time. That leaves
+ * spare rows or columns and no data out of place, and replacing it with an absolute size would
+ * change the requests test/grid-growth.test.ts pins. Near the spreadsheet's size limit the replay
+ * is refused instead, which `ensureGridSize` settles by reading the grid back.
  *
- * @returns {{ options: typeof BATCH_UPDATE_RETRY; replayedAfterServerError: () => boolean }}
+ * @returns {{ options: { retryConfig: typeof BATCH_UPDATE_RETRY.retryConfig & { onRetryAttempt: (error: any) => void } }; replayedAfterServerError: () => boolean }}
  */
 const batchUpdateRetry = () => {
   let serverError = false;
@@ -468,10 +469,20 @@ export default class GoogleSheet {
     if (neededCols > cols) requests.push({ appendDimension: { sheetId, dimension: 'COLUMNS', length: neededCols - cols } });
     if (!requests.length) return;
 
-    await this.sheets.spreadsheets.batchUpdate({
-      spreadsheetId: spreadsheetId || this.spreadsheetId,
-      requestBody: { requests },
-    }, BATCH_UPDATE_RETRY);
+    const retry = batchUpdateRetry();
+    try {
+      await this.sheets.spreadsheets.batchUpdate({
+        spreadsheetId: spreadsheetId || this.spreadsheetId,
+        requestBody: { requests },
+      }, retry.options);
+    } catch (error: any) {
+      // A replay refused after a 5xx, near the size limit: the first attempt may already have
+      // grown the grid enough, and only the grid itself can say so.
+      if (!(retry.replayedAfterServerError() && error?.status === 400) || sheetId === undefined || sheetId === null) throw error;
+      const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
+      const grid = current.find((it) => it.properties?.sheetId === sheetId)?.properties?.gridProperties;
+      if ((grid?.rowCount ?? 0) < neededRows || (grid?.columnCount ?? 0) < neededCols) throw error;
+    }
   }
 
   /**
@@ -541,9 +552,10 @@ export default class GoogleSheet {
     } catch (error: any) {
       // A replay refused after a 5xx: if the sheet is gone, the first attempt removed it, which is
       // what was asked. Checked against the spreadsheet, not the wording of Google's 400.
-      if (!(retry.replayedAfterServerError() && error?.status === 400)) throw error;
+      const sheetId = sheet.properties?.sheetId;
+      if (!(retry.replayedAfterServerError() && error?.status === 400) || sheetId === undefined || sheetId === null) throw error;
       const { sheets: remaining = [] } = await this.getSpreadsheet(spreadsheetId);
-      if (remaining.some((it) => it.properties?.sheetId === sheet.properties?.sheetId)) throw error;
+      if (remaining.some((it) => it.properties?.sheetId === sheetId)) throw error;
       warn(`worksheet "${title}" was removed by an attempt that was answered with a server error`);
     }
     this.worksheetTitle = '';
