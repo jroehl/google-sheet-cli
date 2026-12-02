@@ -214,6 +214,27 @@ describe('write retries (#467)', () => {
     expect(sheetTitles()).to.deep.equal([SHEET, 'Added']);
   });
 
+  it('adds the worksheet when google applied the add before a 503 and the replays ran out on 429s', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
+    fake.failRequests(3, { path: BATCH_UPDATE, status: 429 });
+
+    const { error, value } = await run(() => gsheet.addWorksheet('Added'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(value.properties.title).to.equal('Added');
+    expect(sheetTitles()).to.deep.equal([SHEET, 'Added']);
+  });
+
+  it('keeps the 429 when the replays after a 503 ran out on quota and the sheet is not there', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
+    fake.failRequests(3, { path: BATCH_UPDATE, status: 429 });
+
+    const { error } = await run(() => gsheet.addWorksheet('Added'));
+
+    expect(error.status).to.equal(429);
+    expect(sheetTitles()).to.deep.equal([SHEET]);
+  });
+
   it('keeps the 503 when every attempt failed and the sheet is not there', async () => {
     fake.failRequests(Infinity, { path: BATCH_UPDATE, status: 503 });
 
