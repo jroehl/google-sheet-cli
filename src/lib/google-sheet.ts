@@ -132,8 +132,13 @@ const BATCH_UPDATE_RETRY = {
  *
  * A batch is applied whole or not at all, so the one case a replay gets wrong is a batch Google
  * applied and then answered with a 5xx: the replay of an `addSheet` or `deleteSheet` is then
- * refused, because the sheet is already there or already gone, and the caller would see a 400 for
- * an operation that happened. Knowing a 5xx came first lets the caller check the outcome instead.
+ * refused, because the sheet is already there or already gone, and the caller would see a bare
+ * 400 for an operation that may have happened. Knowing a 5xx came first lets the caller say so,
+ * or check the outcome where the spreadsheet can tell.
+ *
+ * `appendDimension` is the exception that is not caught: its replay succeeds and grows the grid
+ * a second time. That leaves spare rows or columns and no data out of place, and replacing it with
+ * an absolute size would change the requests test/grid-growth.test.ts pins.
  *
  * @returns {{ options: typeof BATCH_UPDATE_RETRY; replayedAfterServerError: () => boolean }}
  */
@@ -497,10 +502,12 @@ export default class GoogleSheet {
       }, retry.options);
       sheet = response.data.replies?.[0]?.addSheet;
     } catch (error: any) {
-      // The first attempt added the sheet and its answer was lost to a 5xx; the replay found it.
-      if (!(retry.replayedAfterServerError() && error?.status === 400 && /already exists/.test(error?.message))) throw error;
-      warn(`worksheet "${title}" was added by an attempt that was answered with a server error`);
-      sheet = await this.getWorksheet(title, spreadsheetId);
+      // Whether the first attempt added the sheet or it was there before cannot be told apart
+      // afterwards, so this still fails; it only stops pointing at a name clash that may not exist.
+      if (retry.replayedAfterServerError() && error?.status === 400) {
+        error.message = `${error.message} (an earlier attempt was answered with a server error and may have added worksheet "${title}" itself)`;
+      }
+      throw error;
     }
     this.worksheetTitle = sheet?.properties?.title;
     return sheet;
@@ -532,8 +539,11 @@ export default class GoogleSheet {
         },
       }, retry.options);
     } catch (error: any) {
-      // The first attempt deleted the sheet and its answer was lost to a 5xx; the replay missed it.
-      if (!(retry.replayedAfterServerError() && error?.status === 400 && /No sheet with id/.test(error?.message))) throw error;
+      // A replay refused after a 5xx: if the sheet is gone, the first attempt removed it, which is
+      // what was asked. Checked against the spreadsheet, not the wording of Google's 400.
+      if (!(retry.replayedAfterServerError() && error?.status === 400)) throw error;
+      const { sheets: remaining = [] } = await this.getSpreadsheet(spreadsheetId);
+      if (remaining.some((it) => it.properties?.sheetId === sheet.properties?.sheetId)) throw error;
       warn(`worksheet "${title}" was removed by an attempt that was answered with a server error`);
     }
     this.worksheetTitle = '';

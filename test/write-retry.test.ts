@@ -152,17 +152,29 @@ describe('write retries (#467)', () => {
     expect(attempts()).to.deep.equal(['POST batchUpdate']);
   });
 
-  it('adds the worksheet once when google applied the batch and then answered 503', async () => {
-    // The one case a replayed batchUpdate gets wrong: the sheet was added, the client never heard,
-    // and the replay is refused because the sheet is there. The add did happen, so it succeeds.
+  it('says an add refused after a 503 may have been carried out by the first attempt', async () => {
+    // The sheet was added, the client never heard, and the replay is refused because the sheet is
+    // there. A sheet that existed before looks the same afterwards, so this cannot succeed; the
+    // error has to stop pointing at a name clash that may not exist.
     fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
 
-    const { error, value } = await run(() => gsheet.addWorksheet('Added'));
+    const { error } = await run(() => gsheet.addWorksheet('Added'));
 
-    expect(error, error?.message).to.equal(undefined);
-    expect(value.properties.title).to.equal('Added');
+    expect(error).to.be.instanceOf(Error);
+    expect(error.message).to.contain('already exists');
+    expect(error.message).to.contain('an earlier attempt was answered with a server error and may have added worksheet "Added" itself');
     expect(sheetTitles()).to.deep.equal([SHEET, 'Added']);
-    expect(attempts()).to.deep.equal(['POST batchUpdate', 'POST batchUpdate', 'GET call']);
+    expect(attempts()).to.deep.equal(['POST batchUpdate', 'POST batchUpdate']);
+  });
+
+  it('does not report a real name clash as success after a 503 that was not applied', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
+
+    const { error } = await run(() => gsheet.addWorksheet(SHEET));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.message).to.contain('already exists');
+    expect(sheetTitles()).to.deep.equal([SHEET]);
   });
 
   it('removes the worksheet when google applied the batch and then answered 503', async () => {
@@ -173,7 +185,20 @@ describe('write retries (#467)', () => {
 
     expect(error, error?.message).to.equal(undefined);
     expect(sheetTitles()).to.deep.equal([SHEET]);
-    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'POST batchUpdate']);
+    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'POST batchUpdate', 'GET call']);
+  });
+
+  it('still fails a remove refused after a 503 when the sheet is still there', async () => {
+    // the replay is refused for a reason other than the sheet being gone
+    fake.addSpreadsheet(SPREADSHEET_ID, 'Retry spreadsheet', [{ title: SHEET }, { title: 'Kept' }]);
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 400 });
+
+    const { error } = await run(() => gsheet.removeWorksheet('Kept'));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.status).to.equal(400);
+    expect(sheetTitles()).to.deep.equal([SHEET, 'Kept']);
   });
 
   it('still reports a real name clash that a quota retry ran into', async () => {
