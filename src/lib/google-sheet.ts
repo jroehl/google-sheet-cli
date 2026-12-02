@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { auth, sheets, sheets_v4 } from '@googleapis/sheets';
 import { CredentialsInput, normalizeCredentials } from './credentials';
 import { log } from './log';
@@ -75,20 +76,19 @@ const QUOTA_BACKOFF_MS = [3_000, 12_000, 48_000];
  * Retry settings handed to every request the client makes.
  *
  * `retryBackoff` is the only thing set, and it replaces nothing but the length of the wait.
- * gaxios keeps deciding *whether* to retry - the same statuses, the same methods, the same three
- * retries - so no request that fails today starts being retried, and a request that succeeds
- * never reaches any of this. A rejection that is not a 429 keeps gaxios' own delay.
+ * For every request that does not pass its own options, gaxios keeps deciding *whether* to retry -
+ * the same statuses, the same methods, the same three retries - and a request that succeeds never
+ * reaches any of this. A rejection that is not a 429 keeps gaxios' own delay.
  *
- * That leaves one gap on purpose: gaxios retries GET, HEAD, PUT, OPTIONS and DELETE, so
- * `spreadsheets.get` and `values.update` are covered but the POSTs - `spreadsheets.batchUpdate`
- * and `values.append` - are not. A 429 is a rejection rather than a half-done write, so those
- * would be safe to replay, but the method list is also what stops a non-idempotent write from
- * being replayed after a 5xx, and narrowing it to the quota case is a bigger change than this
- * one is meant to be.
+ * gaxios only retries GET, HEAD, PUT, OPTIONS and DELETE, so this alone covers `spreadsheets.get`
+ * and `values.update` but no POST. The `batchUpdate` calls opt in one by one with
+ * `BATCH_UPDATE_RETRY`; `spreadsheets.create` stays out, because a create Google carried out
+ * before answering with a 5xx would be replayed into a second spreadsheet.
  */
 const RETRY_CONFIG = {
   retryBackoff: (error: any, defaultBackoffMs: number): Promise<void> => {
-    // gaxios has already counted this attempt when it calls us, so the first retry is 1.
+    // gaxios has already counted this attempt when it calls us, so the first retry is 1. A 5xx
+    // retry before a 429 moves the schedule on too, which only makes the quota wait longer.
     const attempt: number = error?.config?.retryConfig?.currentRetryAttempt || 1;
     const quota = error?.response?.status === 429;
     const ms = quota ? QUOTA_BACKOFF_MS[attempt - 1] ?? QUOTA_BACKOFF_MS[QUOTA_BACKOFF_MS.length - 1] : defaultBackoffMs;
@@ -97,6 +97,83 @@ const RETRY_CONFIG = {
     return new Promise((resolve) => setTimeout(resolve, ms));
   },
 };
+
+/**
+ * Per-request options that let a `spreadsheets.batchUpdate` POST be retried on 429 and 5xx (#467).
+ *
+ * A single transient 503 on `addWorksheet` failed a whole release run, because POST is not in
+ * gaxios' default method list. googleapis-common deep-merges these options over the client's, so
+ * `RETRY_CONFIG.retryBackoff` - and with it the quota schedule - still decides how long to wait.
+ * That merge combines arrays index by index, so `RETRY_CONFIG` must not set either list itself:
+ * `['POST']` would only overwrite its first entry.
+ *
+ * The status list is spelled out, since gaxios' default would also replay 1xx and 408, and
+ * `noResponseRetries` is 0: a request that got no answer may have been carried out, and only a
+ * status says it was not.
+ *
+ * A 5xx waits 1s, 2s and 12s, where gaxios' default of 100ms, 500ms and 1.5s gave up 2.1s after
+ * the first 503, short enough that a backend hiccup of a few seconds still failed the run. A 429
+ * keeps the quota schedule, which `retryBackoff` picks by status.
+ */
+const BATCH_UPDATE_RETRY = {
+  retryConfig: {
+    httpMethodsToRetry: ['POST'],
+    statusCodesToRetry: [
+      [429, 429],
+      [500, 599],
+    ],
+    noResponseRetries: 0,
+    // these two produce 1s, 2s, 12s; GRID_SIZING_SERVER_ERROR_DELAYS_MS repeats that by hand
+    retryDelay: 1_000,
+    retryDelayMultiplier: 5,
+  },
+};
+
+/**
+ * `BATCH_UPDATE_RETRY` for one call, plus whether that call was answered with a 5xx before it
+ * was replayed.
+ *
+ * A batch is applied whole or not at all, so the one case a replay gets wrong is a batch Google
+ * applied and then answered with a 5xx: the replay of an `addSheet` or `deleteSheet` is then
+ * refused, because the sheet is already there or already gone, and the caller would see a bare
+ * 400 for an operation that may have happened. Knowing a 5xx came first lets the caller check
+ * the spreadsheet for the outcome.
+ *
+ * `appendDimension` is relative, so its replay would grow the grid a second time instead of being
+ * refused. `ensureGridSize` therefore does not use this; see `GRID_SIZING_RETRY`.
+ *
+ * @returns {{ options: { retryConfig: typeof BATCH_UPDATE_RETRY.retryConfig & { onRetryAttempt: (error: any) => void } }; replayedAfterServerError: () => boolean }}
+ */
+const batchUpdateRetry = () => {
+  let serverError = false;
+  return {
+    options: {
+      retryConfig: {
+        ...BATCH_UPDATE_RETRY.retryConfig,
+        onRetryAttempt: (error: any): void => {
+          if (error?.response?.status >= 500) serverError = true;
+        },
+      },
+    },
+    replayedAfterServerError: (): boolean => serverError,
+  };
+};
+
+/**
+ * Grid sizing retries a 429 like any other batch, but handles a 5xx itself. A 429 is a rejection,
+ * while a 5xx may follow a batch Google applied, and replaying a relative `appendDimension` then
+ * grows the grid twice: spare cells that count against the spreadsheet's size limit. So after a
+ * 5xx `ensureGridSize` waits, reads the grid back and appends only what is still missing. The
+ * waits are the ones `BATCH_UPDATE_RETRY` gives every other batch.
+ */
+const GRID_SIZING_RETRY = {
+  retryConfig: {
+    ...BATCH_UPDATE_RETRY.retryConfig,
+    statusCodesToRetry: [[429, 429]],
+  },
+};
+// what BATCH_UPDATE_RETRY's retryDelay and retryDelayMultiplier make gaxios wait; change together
+const GRID_SIZING_SERVER_ERROR_DELAYS_MS = [1_000, 2_000, 12_000];
 
 /**
  * GoogleSheet helper class for CRUD operations
@@ -399,20 +476,35 @@ export default class GoogleSheet {
    * @memberof GoogleSheet
    */
   private async ensureGridSize(sheet: sheets_v4.Schema$Sheet, neededRows: number, neededCols: number, spreadsheetId?: string): Promise<void> {
-    const { rowCount, columnCount } = sheet.properties?.gridProperties || {};
-    const rows = rowCount ?? 0;
-    const cols = columnCount ?? 0;
     const sheetId = sheet.properties?.sheetId;
+    let grid = sheet.properties?.gridProperties;
 
-    const requests: sheets_v4.Schema$Request[] = [];
-    if (neededRows > rows) requests.push({ appendDimension: { sheetId, dimension: 'ROWS', length: neededRows - rows } });
-    if (neededCols > cols) requests.push({ appendDimension: { sheetId, dimension: 'COLUMNS', length: neededCols - cols } });
-    if (!requests.length) return;
+    for (let serverErrors = 0; ; serverErrors++) {
+      const rows = grid?.rowCount ?? 0;
+      const cols = grid?.columnCount ?? 0;
+      const requests: sheets_v4.Schema$Request[] = [];
+      if (neededRows > rows) requests.push({ appendDimension: { sheetId, dimension: 'ROWS', length: neededRows - rows } });
+      if (neededCols > cols) requests.push({ appendDimension: { sheetId, dimension: 'COLUMNS', length: neededCols - cols } });
+      if (!requests.length) return;
 
-    await this.sheets.spreadsheets.batchUpdate({
-      spreadsheetId: spreadsheetId || this.spreadsheetId,
-      requestBody: { requests },
-    });
+      try {
+        await this.sheets.spreadsheets.batchUpdate({
+          spreadsheetId: spreadsheetId || this.spreadsheetId,
+          requestBody: { requests },
+        }, GRID_SIZING_RETRY);
+        return;
+      } catch (error: any) {
+        const delay = GRID_SIZING_SERVER_ERROR_DELAYS_MS[serverErrors];
+        if (!(error?.status >= 500) || delay === undefined || sheetId === undefined || sheetId === null) throw error;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
+        const found = current.find((it) => it.properties?.sheetId === sheetId);
+        // The write that follows goes by title, so a sheet renamed during the wait would send it to
+        // whichever tab carries that title now.
+        if (!found || found.properties?.title !== sheet.properties?.title) throw error;
+        grid = found.properties?.gridProperties;
+      }
+    }
   }
 
   /**
@@ -424,21 +516,39 @@ export default class GoogleSheet {
    * @memberof GoogleSheet
    */
   async addWorksheet(title: string, spreadsheetId?: string): Promise<sheets_v4.Schema$Sheet | undefined> {
-    const response = await this.sheets.spreadsheets.batchUpdate({
-      spreadsheetId: spreadsheetId || this.spreadsheetId,
-      requestBody: {
-        requests: [
-          {
-            addSheet: {
-              properties: {
-                title,
+    // Chosen here rather than by Google, so that after a 5xx the sheet this call created can be told
+    // apart from one that was there before. Google takes any unused id and refuses a used one
+    // (AddSheetRequest, https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets/request#addsheetrequest).
+    const sheetId = randomInt(1, 2 ** 31 - 1);
+    const retry = batchUpdateRetry();
+    let sheet: sheets_v4.Schema$Sheet | undefined;
+    try {
+      const response = await this.sheets.spreadsheets.batchUpdate({
+        spreadsheetId: spreadsheetId || this.spreadsheetId,
+        requestBody: {
+          requests: [
+            {
+              addSheet: {
+                properties: {
+                  sheetId,
+                  title,
+                },
               },
             },
-          },
-        ],
-      },
-    });
-    const sheet = response.data.replies?.[0]?.addSheet;
+          ],
+        },
+      }, retry.options);
+      sheet = response.data.replies?.[0]?.addSheet;
+    } catch (error: any) {
+      // Any attempt answered with a 5xx may have added the sheet, whatever the last one got (a
+      // refused replay, a 429, another 5xx): if a sheet with this call's id and title is there, an
+      // attempt added it, which is what was asked.
+      if (!(retry.replayedAfterServerError() || error?.status >= 500)) throw error;
+      const current = (await this.getSpreadsheet(spreadsheetId).catch(() => undefined))?.sheets ?? [];
+      sheet = current.find((it) => it.properties?.sheetId === sheetId && it.properties?.title === title);
+      if (!sheet) throw error;
+      warn(`worksheet "${title}" was added by an attempt that was answered with a server error`);
+    }
     this.worksheetTitle = sheet?.properties?.title;
     return sheet;
   }
@@ -453,18 +563,30 @@ export default class GoogleSheet {
    */
   async removeWorksheet(title: string, spreadsheetId?: string): Promise<void> {
     const sheet = await this.getWorksheet(title, spreadsheetId);
-    await this.sheets.spreadsheets.batchUpdate({
-      spreadsheetId: spreadsheetId || this.spreadsheetId,
-      requestBody: {
-        requests: [
-          {
-            deleteSheet: {
-              sheetId: sheet.properties?.sheetId || -1,
+    const retry = batchUpdateRetry();
+    try {
+      await this.sheets.spreadsheets.batchUpdate({
+        spreadsheetId: spreadsheetId || this.spreadsheetId,
+        requestBody: {
+          requests: [
+            {
+              deleteSheet: {
+                // `??`, not `||`: a spreadsheet's first worksheet has id 0
+                sheetId: sheet.properties?.sheetId ?? -1,
+              },
             },
-          },
-        ],
-      },
-    });
+          ],
+        },
+      }, retry.options);
+    } catch (error: any) {
+      // Any attempt answered with a 5xx may have removed the sheet, whatever the last one got: if
+      // the sheet is gone, that is what was asked. Checked against the spreadsheet, not an error text.
+      const sheetId = sheet.properties?.sheetId;
+      if (!retry.replayedAfterServerError() || sheetId === undefined || sheetId === null) throw error;
+      const { sheets: remaining = [] } = await this.getSpreadsheet(spreadsheetId);
+      if (remaining.some((it) => it.properties?.sheetId === sheetId)) throw error;
+      warn(`worksheet "${title}" was removed by an attempt that was answered with a server error`);
+    }
     this.worksheetTitle = '';
   }
 
@@ -479,22 +601,33 @@ export default class GoogleSheet {
    */
   async renameWorksheet(title: string, newTitle: string, spreadsheetId?: string): Promise<void> {
     const worksheet = await this.getWorksheet(title, spreadsheetId);
-    await this.sheets.spreadsheets.batchUpdate({
-      spreadsheetId: spreadsheetId || this.spreadsheetId,
-      requestBody: {
-        requests: [
-          {
-            updateSheetProperties: {
-              properties: {
-                sheetId: worksheet.properties?.sheetId || -1,
-                title: newTitle,
+    const sheetId = worksheet.properties?.sheetId;
+    const retry = batchUpdateRetry();
+    try {
+      await this.sheets.spreadsheets.batchUpdate({
+        spreadsheetId: spreadsheetId || this.spreadsheetId,
+        requestBody: {
+          requests: [
+            {
+              updateSheetProperties: {
+                properties: {
+                  sheetId: sheetId ?? -1,
+                  title: newTitle,
+                },
+                fields: 'title',
               },
-              fields: 'title',
             },
-          },
-        ],
-      },
-    });
+          ],
+        },
+      }, retry.options);
+    } catch (error: any) {
+      // Any attempt answered with a 5xx may have renamed the sheet, whatever the last one got: if it
+      // already carries the new title, that is what was asked.
+      if (!retry.replayedAfterServerError() || sheetId === undefined || sheetId === null) throw error;
+      const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
+      if (current.find((it) => it.properties?.sheetId === sheetId)?.properties?.title !== newTitle) throw error;
+      warn(`worksheet "${title}" was renamed by an attempt that was answered with a server error`);
+    }
     this.worksheetTitle = newTitle;
   }
 
