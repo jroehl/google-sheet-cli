@@ -177,7 +177,13 @@ const GRID_SIZING_RETRY = {
  * A 429 is a rejection, so a create it answered made nothing and can be sent again on the quota
  * schedule. A 5xx is not retried: the spreadsheet may exist, and a replay would make a second one.
  */
-const CREATE_RETRY = GRID_SIZING_RETRY;
+// its own object, so that widening grid sizing's retry never reaches a create
+const CREATE_RETRY = {
+  retryConfig: {
+    ...BATCH_UPDATE_RETRY.retryConfig,
+    statusCodesToRetry: [[429, 429]],
+  },
+};
 
 // what BATCH_UPDATE_RETRY's retryDelay and retryDelayMultiplier make gaxios wait; change together
 const GRID_SIZING_SERVER_ERROR_DELAYS_MS = [1_000, 2_000, 12_000];
