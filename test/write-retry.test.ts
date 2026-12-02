@@ -163,7 +163,8 @@ describe('write retries (#467)', () => {
     expect(error).to.be.instanceOf(Error);
     expect(error.message).to.contain('The service is currently unavailable.');
     expect(error.status).to.equal(503);
-    expect(attempts()).to.deep.equal(Array(4).fill('POST batchUpdate'));
+    // the read afterwards checks whether one of the 503s still added the sheet
+    expect(attempts()).to.deep.equal([...Array(4).fill('POST batchUpdate'), 'GET call']);
     expect(sheetTitles()).to.deep.equal([SHEET]);
     // 15s in all: a backend hiccup of a few seconds is outlasted, gaxios' default 2.1s was not
     expect(delays).to.deep.equal([1000, 2000, 12000]);
@@ -200,6 +201,26 @@ describe('write retries (#467)', () => {
     expect(error).to.be.instanceOf(Error);
     expect(error.status).to.equal(400);
     expect(sheetTitles()).to.deep.equal([SHEET]);
+  });
+
+  it('adds the worksheet when the last attempt went through but was still answered 503', async () => {
+    fake.failRequests(3, { path: BATCH_UPDATE, status: 503 });
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
+
+    const { error, value } = await run(() => gsheet.addWorksheet('Added'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(value.properties.title).to.equal('Added');
+    expect(sheetTitles()).to.deep.equal([SHEET, 'Added']);
+  });
+
+  it('keeps the 503 when every attempt failed and the sheet is not there', async () => {
+    fake.failRequests(Infinity, { path: BATCH_UPDATE, status: 503 });
+
+    const { error } = await run(() => gsheet.addWorksheet('Added'));
+
+    expect(error.status).to.equal(503);
+    expect(attempts()).to.deep.equal([...Array(4).fill('POST batchUpdate'), 'GET call']);
   });
 
   it('sends its own sheet id with the add', async () => {

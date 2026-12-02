@@ -541,10 +541,11 @@ export default class GoogleSheet {
       }, retry.options);
       sheet = response.data.replies?.[0]?.addSheet;
     } catch (error: any) {
-      // A replay refused after a 5xx: if a sheet with this call's id and title is there, the first
-      // attempt added it, which is what was asked.
-      if (!(retry.replayedAfterServerError() && error?.status === 400)) throw error;
-      const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
+      // A replay refused after a 5xx, or a 5xx on the last attempt: if a sheet with this call's id
+      // and title is there, an attempt added it, which is what was asked.
+      const refusedReplay = retry.replayedAfterServerError() && error?.status === 400;
+      if (!(refusedReplay || error?.status >= 500)) throw error;
+      const current = (await this.getSpreadsheet(spreadsheetId).catch(() => undefined))?.sheets ?? [];
       sheet = current.find((it) => it.properties?.sheetId === sheetId && it.properties?.title === title);
       if (!sheet) throw error;
       warn(`worksheet "${title}" was added by an attempt that was answered with a server error`);
