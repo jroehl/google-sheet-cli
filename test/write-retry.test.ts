@@ -189,7 +189,66 @@ describe('write retries (#467)', () => {
     expect(error.message).to.contain('already exists');
     expect(error.message).to.contain('an earlier attempt was answered with a server error and may have added worksheet "Added" itself');
     expect(sheetTitles()).to.deep.equal([SHEET, 'Added']);
-    expect(attempts()).to.deep.equal(['POST batchUpdate', 'POST batchUpdate']);
+    expect(attempts()).to.deep.equal(['POST batchUpdate', 'POST batchUpdate', 'GET call']);
+  });
+
+  it('does not suggest an earlier attempt added a sheet that is not there', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 400 });
+
+    const { error } = await run(() => gsheet.addWorksheet('Added'));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.status).to.equal(400);
+    expect(error.message).to.not.contain('may have added');
+  });
+
+  it('renames when google applied the rename before its 500 and refused the replay', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 500, apply: true });
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 400 });
+
+    const { error } = await run(() => gsheet.renameWorksheet(SHEET, 'Renamed'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(sheetTitles()).to.deep.equal(['Renamed']);
+  });
+
+  it('still fails a rename refused after a 500 that did not rename', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 500 });
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 400 });
+
+    const { error } = await run(() => gsheet.renameWorksheet(SHEET, 'Renamed'));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.status).to.equal(400);
+    expect(sheetTitles()).to.deep.equal([SHEET]);
+  });
+
+  it('starts the quota schedule at its first step when a 503 came before the 429', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 429 });
+
+    const { error, delays } = await run(() => gsheet.addWorksheet('Added'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(delays).to.deep.equal([1000, 3000]);
+  });
+
+  it('does not write after a 503 when the sized sheet was renamed during the wait', async () => {
+    // the write goes by title, which now names a different tab
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
+    const read = gsheet.getSpreadsheet.bind(gsheet);
+    let reads = 0;
+    gsheet.getSpreadsheet = async (id?: string) => {
+      if (++reads === 2) fake.worksheet(SPREADSHEET_ID, SHEET).title = 'Moved';
+      return read(id);
+    };
+
+    const { error } = await run(() => gsheet.updateData([['past the grid']], { worksheetTitle: SHEET, minRow: 12, minCol: 1 }));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.status).to.equal(503);
+    expect(attempts()).to.not.include('PUT call');
   });
 
   it('does not report a real name clash as success after a 503 that was not applied', async () => {

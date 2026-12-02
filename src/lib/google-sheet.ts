@@ -86,9 +86,11 @@ const QUOTA_BACKOFF_MS = [3_000, 12_000, 48_000];
  */
 const RETRY_CONFIG = {
   retryBackoff: (error: any, defaultBackoffMs: number): Promise<void> => {
-    // gaxios has already counted this attempt when it calls us, so the first retry is 1.
-    const attempt: number = error?.config?.retryConfig?.currentRetryAttempt || 1;
     const quota = error?.response?.status === 429;
+    // Counted on the request's own retryConfig, which lives across its attempts: a batch can be
+    // retried for a 5xx first, and that retry must not use up a step of the quota schedule.
+    const retryConfig = error?.config?.retryConfig;
+    const attempt: number = quota && retryConfig ? (retryConfig.quotaRetryAttempt = (retryConfig.quotaRetryAttempt ?? 0) + 1) : 1;
     const ms = quota ? QUOTA_BACKOFF_MS[attempt - 1] ?? QUOTA_BACKOFF_MS[QUOTA_BACKOFF_MS.length - 1] : defaultBackoffMs;
     // A silent 48 second pause is indistinguishable from a hang, so say what is being waited for.
     if (quota) warn(`quota exceeded, retrying in ${Math.round(ms / 1000)}s (attempt ${attempt} of ${QUOTA_BACKOFF_MS.length})`);
@@ -121,6 +123,7 @@ const BATCH_UPDATE_RETRY = {
       [500, 599],
     ],
     noResponseRetries: 0,
+    // these two produce 1s, 2s, 12s; GRID_SIZING_SERVER_ERROR_DELAYS_MS repeats that by hand
     retryDelay: 1_000,
     retryDelayMultiplier: 5,
   },
@@ -169,6 +172,7 @@ const GRID_SIZING_RETRY = {
     statusCodesToRetry: [[429, 429]],
   },
 };
+// what BATCH_UPDATE_RETRY's retryDelay and retryDelayMultiplier make gaxios wait; change together
 const GRID_SIZING_SERVER_ERROR_DELAYS_MS = [1_000, 2_000, 12_000];
 
 /**
@@ -495,7 +499,9 @@ export default class GoogleSheet {
         await new Promise((resolve) => setTimeout(resolve, delay));
         const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
         const found = current.find((it) => it.properties?.sheetId === sheetId);
-        if (!found) throw error;
+        // The write that follows goes by title, so a sheet renamed during the wait would send it to
+        // whichever tab carries that title now.
+        if (!found || found.properties?.title !== sheet.properties?.title) throw error;
         grid = found.properties?.gridProperties;
       }
     }
@@ -532,7 +538,10 @@ export default class GoogleSheet {
       // Whether the first attempt added the sheet or it was there before cannot be told apart
       // afterwards, so this still fails; it only stops pointing at a name clash that may not exist.
       if (retry.replayedAfterServerError() && error?.status === 400) {
-        error.message = `${error.message} (an earlier attempt was answered with a server error and may have added worksheet "${title}" itself)`;
+        const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId).catch(() => ({ sheets: undefined }));
+        if (current.some((it) => it.properties?.title === title)) {
+          error.message = `${error.message} (an earlier attempt was answered with a server error and may have added worksheet "${title}" itself)`;
+        }
       }
       throw error;
     }
@@ -588,22 +597,32 @@ export default class GoogleSheet {
    */
   async renameWorksheet(title: string, newTitle: string, spreadsheetId?: string): Promise<void> {
     const worksheet = await this.getWorksheet(title, spreadsheetId);
-    await this.sheets.spreadsheets.batchUpdate({
-      spreadsheetId: spreadsheetId || this.spreadsheetId,
-      requestBody: {
-        requests: [
-          {
-            updateSheetProperties: {
-              properties: {
-                sheetId: worksheet.properties?.sheetId ?? -1,
-                title: newTitle,
+    const sheetId = worksheet.properties?.sheetId;
+    const retry = batchUpdateRetry();
+    try {
+      await this.sheets.spreadsheets.batchUpdate({
+        spreadsheetId: spreadsheetId || this.spreadsheetId,
+        requestBody: {
+          requests: [
+            {
+              updateSheetProperties: {
+                properties: {
+                  sheetId: sheetId ?? -1,
+                  title: newTitle,
+                },
+                fields: 'title',
               },
-              fields: 'title',
             },
-          },
-        ],
-      },
-    }, BATCH_UPDATE_RETRY);
+          ],
+        },
+      }, retry.options);
+    } catch (error: any) {
+      // A replay refused after a 5xx: if the sheet already carries the new title, the first
+      // attempt renamed it.
+      if (!(retry.replayedAfterServerError() && error?.status === 400) || sheetId === undefined || sheetId === null) throw error;
+      const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
+      if (current.find((it) => it.properties?.sheetId === sheetId)?.properties?.title !== newTitle) throw error;
+    }
     this.worksheetTitle = newTitle;
   }
 
