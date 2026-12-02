@@ -602,8 +602,12 @@ export class FakeSheets {
         if (spreadsheet.sheets.some((s) => s.title === title)) {
           return this.badRequest(`Invalid requests[0].addSheet: A sheet with the name "${title}" already exists. Please enter another name.`);
         }
+        const requestedId = request.addSheet.properties?.sheetId;
+        if (requestedId !== undefined && spreadsheet.sheets.some((s) => s.sheetId === requestedId)) {
+          return this.badRequest(`Invalid requests[0].addSheet: Sheet with id ${requestedId} already exists.`);
+        }
         const sheet: FakeWorksheet = {
-          sheetId: this.nextSheetId++,
+          sheetId: requestedId ?? this.nextSheetId++,
           title,
           index: spreadsheet.sheets.length,
           rowCount: request.addSheet.properties?.gridProperties?.rowCount ?? 1000,

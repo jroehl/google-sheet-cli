@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { auth, sheets, sheets_v4 } from '@googleapis/sheets';
 import { CredentialsInput, normalizeCredentials } from './credentials';
 import { log } from './log';
@@ -136,8 +137,8 @@ const BATCH_UPDATE_RETRY = {
  * A batch is applied whole or not at all, so the one case a replay gets wrong is a batch Google
  * applied and then answered with a 5xx: the replay of an `addSheet` or `deleteSheet` is then
  * refused, because the sheet is already there or already gone, and the caller would see a bare
- * 400 for an operation that may have happened. Knowing a 5xx came first lets the caller say so,
- * or check the outcome where the spreadsheet can tell.
+ * 400 for an operation that may have happened. Knowing a 5xx came first lets the caller check
+ * the spreadsheet for the outcome.
  *
  * `appendDimension` is relative, so its replay would grow the grid a second time instead of being
  * refused. `ensureGridSize` therefore does not use this; see `GRID_SIZING_RETRY`.
@@ -516,6 +517,10 @@ export default class GoogleSheet {
    * @memberof GoogleSheet
    */
   async addWorksheet(title: string, spreadsheetId?: string): Promise<sheets_v4.Schema$Sheet | undefined> {
+    // Chosen here rather than by Google, so that after a 5xx the sheet this call created can be told
+    // apart from one that was there before. Google takes any unused id and refuses a used one
+    // (AddSheetRequest, https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets/request#addsheetrequest).
+    const sheetId = randomInt(1, 2 ** 31 - 1);
     const retry = batchUpdateRetry();
     let sheet: sheets_v4.Schema$Sheet | undefined;
     try {
@@ -526,6 +531,7 @@ export default class GoogleSheet {
             {
               addSheet: {
                 properties: {
+                  sheetId,
                   title,
                 },
               },
@@ -535,15 +541,13 @@ export default class GoogleSheet {
       }, retry.options);
       sheet = response.data.replies?.[0]?.addSheet;
     } catch (error: any) {
-      // Whether the first attempt added the sheet or it was there before cannot be told apart
-      // afterwards, so this still fails; it only stops pointing at a name clash that may not exist.
-      if (retry.replayedAfterServerError() && error?.status === 400) {
-        const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId).catch(() => ({ sheets: undefined }));
-        if (current.some((it) => it.properties?.title === title)) {
-          error.message = `${error.message} (an earlier attempt was answered with a server error and may have added worksheet "${title}" itself)`;
-        }
-      }
-      throw error;
+      // A replay refused after a 5xx: if a sheet with this call's id and title is there, the first
+      // attempt added it, which is what was asked.
+      if (!(retry.replayedAfterServerError() && error?.status === 400)) throw error;
+      const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
+      sheet = current.find((it) => it.properties?.sheetId === sheetId && it.properties?.title === title);
+      if (!sheet) throw error;
+      warn(`worksheet "${title}" was added by an attempt that was answered with a server error`);
     }
     this.worksheetTitle = sheet?.properties?.title;
     return sheet;

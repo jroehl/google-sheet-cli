@@ -177,22 +177,21 @@ describe('write retries (#467)', () => {
     expect(attempts()).to.deep.equal(['POST batchUpdate']);
   });
 
-  it('says an add refused after a 503 may have been carried out by the first attempt', async () => {
+  it('adds the worksheet when google applied the add before its 503 and refused the replay', async () => {
     // The sheet was added, the client never heard, and the replay is refused because the sheet is
-    // there. A sheet that existed before looks the same afterwards, so this cannot succeed; the
-    // error has to stop pointing at a name clash that may not exist.
+    // there. The id this call chose tells that sheet apart from one that existed before.
     fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
 
-    const { error } = await run(() => gsheet.addWorksheet('Added'));
+    const { error, value } = await run(() => gsheet.addWorksheet('Added'));
 
-    expect(error).to.be.instanceOf(Error);
-    expect(error.message).to.contain('already exists');
-    expect(error.message).to.contain('an earlier attempt was answered with a server error and may have added worksheet "Added" itself');
+    expect(error, error?.message).to.equal(undefined);
+    expect(value.properties.title).to.equal('Added');
+    expect((gsheet as any).worksheetTitle).to.equal('Added');
     expect(sheetTitles()).to.deep.equal([SHEET, 'Added']);
     expect(attempts()).to.deep.equal(['POST batchUpdate', 'POST batchUpdate', 'GET call']);
   });
 
-  it('does not suggest an earlier attempt added a sheet that is not there', async () => {
+  it('still fails an add refused after a 503 when the sheet was not added', async () => {
     fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
     fake.failRequests(1, { path: BATCH_UPDATE, status: 400 });
 
@@ -200,7 +199,16 @@ describe('write retries (#467)', () => {
 
     expect(error).to.be.instanceOf(Error);
     expect(error.status).to.equal(400);
-    expect(error.message).to.not.contain('may have added');
+    expect(sheetTitles()).to.deep.equal([SHEET]);
+  });
+
+  it('sends its own sheet id with the add', async () => {
+    const { value } = await run(() => gsheet.addWorksheet('Added'));
+
+    const sent = fake.requests.filter((it) => it.url.includes(':batchUpdate'))[0].body;
+    const id = sent.requests[0].addSheet.properties.sheetId;
+    expect(id).to.be.a('number').and.to.be.greaterThan(0);
+    expect(value.properties.sheetId).to.equal(id);
   });
 
   it('renames when google applied the rename before its 500 and refused the replay', async () => {
