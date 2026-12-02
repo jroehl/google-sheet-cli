@@ -87,11 +87,10 @@ const QUOTA_BACKOFF_MS = [3_000, 12_000, 48_000];
  */
 const RETRY_CONFIG = {
   retryBackoff: (error: any, defaultBackoffMs: number): Promise<void> => {
+    // gaxios has already counted this attempt when it calls us, so the first retry is 1. A 5xx
+    // retry before a 429 moves the schedule on too, which only makes the quota wait longer.
+    const attempt: number = error?.config?.retryConfig?.currentRetryAttempt || 1;
     const quota = error?.response?.status === 429;
-    // Counted on the request's own retryConfig, which lives across its attempts: a batch can be
-    // retried for a 5xx first, and that retry must not use up a step of the quota schedule.
-    const retryConfig = error?.config?.retryConfig;
-    const attempt: number = quota && retryConfig ? (retryConfig.quotaRetryAttempt = (retryConfig.quotaRetryAttempt ?? 0) + 1) : 1;
     const ms = quota ? QUOTA_BACKOFF_MS[attempt - 1] ?? QUOTA_BACKOFF_MS[QUOTA_BACKOFF_MS.length - 1] : defaultBackoffMs;
     // A silent 48 second pause is indistinguishable from a hang, so say what is being waited for.
     if (quota) warn(`quota exceeded, retrying in ${Math.round(ms / 1000)}s (attempt ${attempt} of ${QUOTA_BACKOFF_MS.length})`);
@@ -580,10 +579,10 @@ export default class GoogleSheet {
         },
       }, retry.options);
     } catch (error: any) {
-      // A replay refused after a 5xx: if the sheet is gone, the first attempt removed it, which is
-      // what was asked. Checked against the spreadsheet, not the wording of Google's 400.
+      // Any attempt answered with a 5xx may have removed the sheet, whatever the last one got: if
+      // the sheet is gone, that is what was asked. Checked against the spreadsheet, not an error text.
       const sheetId = sheet.properties?.sheetId;
-      if (!(retry.replayedAfterServerError() && error?.status === 400) || sheetId === undefined || sheetId === null) throw error;
+      if (!retry.replayedAfterServerError() || sheetId === undefined || sheetId === null) throw error;
       const { sheets: remaining = [] } = await this.getSpreadsheet(spreadsheetId);
       if (remaining.some((it) => it.properties?.sheetId === sheetId)) throw error;
       warn(`worksheet "${title}" was removed by an attempt that was answered with a server error`);
@@ -622,11 +621,12 @@ export default class GoogleSheet {
         },
       }, retry.options);
     } catch (error: any) {
-      // A replay refused after a 5xx: if the sheet already carries the new title, the first
-      // attempt renamed it.
-      if (!(retry.replayedAfterServerError() && error?.status === 400) || sheetId === undefined || sheetId === null) throw error;
+      // Any attempt answered with a 5xx may have renamed the sheet, whatever the last one got: if it
+      // already carries the new title, that is what was asked.
+      if (!retry.replayedAfterServerError() || sheetId === undefined || sheetId === null) throw error;
       const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
       if (current.find((it) => it.properties?.sheetId === sheetId)?.properties?.title !== newTitle) throw error;
+      warn(`worksheet "${title}" was renamed by an attempt that was answered with a server error`);
     }
     this.worksheetTitle = newTitle;
   }

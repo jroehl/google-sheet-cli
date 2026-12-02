@@ -235,6 +235,38 @@ describe('write retries (#467)', () => {
     expect(sheetTitles()).to.deep.equal([SHEET]);
   });
 
+  it('removes the worksheet when google applied the remove before a 503 and the replays ran out on 429s', async () => {
+    fake.addSpreadsheet(SPREADSHEET_ID, 'Retry spreadsheet', [{ title: SHEET }, { title: 'Doomed' }]);
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
+    fake.failRequests(3, { path: BATCH_UPDATE, status: 429 });
+
+    const { error } = await run(() => gsheet.removeWorksheet('Doomed'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(sheetTitles()).to.deep.equal([SHEET]);
+  });
+
+  it('renames the worksheet when google applied the rename before a 503 and the replays ran out on 429s', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
+    fake.failRequests(3, { path: BATCH_UPDATE, status: 429 });
+
+    const { error } = await run(() => gsheet.renameWorksheet(SHEET, 'Renamed'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(sheetTitles()).to.deep.equal(['Renamed']);
+  });
+
+  it('keeps the 429 on a remove whose replays ran out on quota while the sheet is still there', async () => {
+    fake.addSpreadsheet(SPREADSHEET_ID, 'Retry spreadsheet', [{ title: SHEET }, { title: 'Kept' }]);
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
+    fake.failRequests(3, { path: BATCH_UPDATE, status: 429 });
+
+    const { error } = await run(() => gsheet.removeWorksheet('Kept'));
+
+    expect(error.status).to.equal(429);
+    expect(sheetTitles()).to.deep.equal([SHEET, 'Kept']);
+  });
+
   it('keeps the 503 when every attempt failed and the sheet is not there', async () => {
     fake.failRequests(Infinity, { path: BATCH_UPDATE, status: 503 });
 
@@ -274,14 +306,15 @@ describe('write retries (#467)', () => {
     expect(sheetTitles()).to.deep.equal([SHEET]);
   });
 
-  it('starts the quota schedule at its first step when a 503 came before the 429', async () => {
+  it('waits on the quota schedule after a 503 came before the 429', async () => {
     fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
     fake.failRequests(1, { path: BATCH_UPDATE, status: 429 });
 
     const { error, delays } = await run(() => gsheet.addWorksheet('Added'));
 
     expect(error, error?.message).to.equal(undefined);
-    expect(delays).to.deep.equal([1000, 3000]);
+    // the 503 retry moves the quota schedule on, as for every other request: a longer wait
+    expect(delays).to.deep.equal([1000, 12000]);
   });
 
   it('does not write after a 503 when the sized sheet was renamed during the wait', async () => {
