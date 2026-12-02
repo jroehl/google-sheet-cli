@@ -472,6 +472,26 @@ describe('write retries (#467)', () => {
     expect(attempts()).to.deep.equal(['POST create']);
   });
 
+  it('creates a spreadsheet after a 429, which google answers without creating anything', async () => {
+    fake.failRequests(1, { path: CREATE, status: 429 });
+
+    const { error, value, delays } = await run(() => gsheet.addSpreadsheet('New'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(value.properties.title).to.equal('New');
+    expect(attempts()).to.deep.equal(['POST create', 'POST create']);
+    expect(delays).to.deep.equal([3000]);
+  });
+
+  it('gives up a create after three 429s', async () => {
+    fake.failRequests(Infinity, { path: CREATE, status: 429 });
+
+    const { error } = await run(() => gsheet.addSpreadsheet('New'));
+
+    expect(error.status).to.equal(429);
+    expect(attempts()).to.deep.equal(Array(4).fill('POST create'));
+  });
+
   it('leaves reads on the retry they already had', async () => {
     fake.failRequests(1, { method: 'GET', path: /^\/v4\/spreadsheets\/[^/]+$/, status: 503 });
 
