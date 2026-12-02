@@ -102,6 +102,8 @@ const RETRY_CONFIG = {
  * A single transient 503 on `addWorksheet` failed a whole release run, because POST is not in
  * gaxios' default method list. googleapis-common deep-merges these options over the client's, so
  * `RETRY_CONFIG.retryBackoff` - and with it the quota schedule - still decides how long to wait.
+ * That merge combines arrays index by index, so `RETRY_CONFIG` must not set either list itself:
+ * `['POST']` would only overwrite its first entry.
  *
  * The status list is spelled out rather than left to gaxios' default, which would also replay
  * 1xx and 408, and `noResponseRetries` is 0: a request that got no answer may have been carried

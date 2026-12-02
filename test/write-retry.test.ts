@@ -163,6 +163,26 @@ describe('write retries (#467)', () => {
     expect(attempts()).to.deep.equal(['POST batchUpdate', 'POST batchUpdate']);
   });
 
+  it('does not replay a batchUpdate that got no response, since google may have applied it', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 0, apply: true });
+
+    const { error } = await run(() => gsheet.addWorksheet('Added'));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.response).to.equal(undefined);
+    expect(attempts()).to.deep.equal(['POST batchUpdate']);
+  });
+
+  it('does not replay a batchUpdate answered with 408', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 408 });
+
+    const { error } = await run(() => gsheet.addWorksheet('Added'));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.status).to.equal(408);
+    expect(attempts()).to.deep.equal(['POST batchUpdate']);
+  });
+
   it('still does not replay spreadsheets.create, which would make a second spreadsheet', async () => {
     fake.failRequests(1, { path: CREATE, status: 503 });
 

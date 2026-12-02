@@ -212,13 +212,6 @@ const formatRange = (title: string, startRow: number, startCol: number, endRow?:
 };
 
 /**
- * The rejection Google sends once a per-minute quota is spent. The wording is the one the live
- * suite reported on 2026-09-07; the 429 and `RESOURCE_EXHAUSTED` are what the API documents for
- * it (https://developers.google.com/workspace/sheets/api/limits). `error.message` is what the
- * client turns into the error a caller sees, so a test asserting on the message is asserting on
- * Google's.
- */
-/**
  * What Google answers when the backend is briefly down, the error a release run died on (#467):
  * "The service is currently unavailable." with HTTP 503 and status `UNAVAILABLE`.
  *
@@ -236,16 +229,27 @@ const serverError = (status: number): FakeResponse => ({
   },
 });
 
+/** Marks a request the fake drops without any answer, the way a reset connection looks */
+const DROPPED: FakeResponse = { status: 0, body: null };
+
 /** A failure `failRequests` set up: which requests it hits, what they get, and how often */
 interface InjectedFailure {
   method: string;
   path: RegExp;
+  /** an HTTP status, or 0 to drop the connection with no response at all */
   status: number;
   /** carry the request out before failing it, as a backend does that commits and then errors */
   apply: boolean;
   timesLeft: number;
 }
 
+/**
+ * The rejection Google sends once a per-minute quota is spent. The wording is the one the live
+ * suite reported on 2026-09-07; the 429 and `RESOURCE_EXHAUSTED` are what the API documents for
+ * it (https://developers.google.com/workspace/sheets/api/limits). `error.message` is what the
+ * client turns into the error a caller sees, so a test asserting on the message is asserting on
+ * Google's.
+ */
 const QUOTA_REJECTION: FakeResponse = {
   status: 429,
   body: {
@@ -327,6 +331,7 @@ export class FakeSheets {
    * next one of any kind matters for the writes that look the worksheet up first: a failure
    * consumed by that GET would pass a test of the POST's retry whether it retried or not.
    *
+   * A `status` of 0 drops the connection instead of answering, so the client gets no response.
    * `apply` carries the request out before answering with the error, which is the one case a
    * retried write can go wrong in: the backend committed, the client never heard.
    *
@@ -473,6 +478,12 @@ export class FakeSheets {
       } catch (error) {
         answer = { status: 500, body: { error: { code: 500, message: (error as Error).message, status: 'INTERNAL' } } };
       }
+      if (answer === DROPPED) {
+        const reset: any = new Error('socket hang up');
+        reset.code = 'ECONNRESET';
+        req.emit('error', reset);
+        return;
+      }
       const payload = Buffer.from(JSON.stringify(answer.body), 'utf8');
       const res: any = new PassThrough();
       res.statusCode = answer.status;
@@ -522,7 +533,7 @@ export class FakeSheets {
     if (failure) {
       failure.timesLeft--;
       if (failure.apply) this.route(method, path, body, parsed);
-      return serverError(failure.status);
+      return failure.status === 0 ? DROPPED : serverError(failure.status);
     }
 
     return this.route(method, path, body, parsed);
