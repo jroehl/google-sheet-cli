@@ -82,8 +82,9 @@ const QUOTA_BACKOFF_MS = [3_000, 12_000, 48_000];
  *
  * gaxios only retries GET, HEAD, PUT, OPTIONS and DELETE, so this alone covers `spreadsheets.get`
  * and `values.update` but no POST. The `batchUpdate` calls opt in one by one with
- * `BATCH_UPDATE_RETRY`; `spreadsheets.create` stays out, because a create Google carried out
- * before answering with a 5xx would be replayed into a second spreadsheet.
+ * `BATCH_UPDATE_RETRY`. `spreadsheets.create` retries a 429 only (`CREATE_RETRY`), because a
+ * create Google carried out before answering with a 5xx would be replayed into a second
+ * spreadsheet.
  */
 const RETRY_CONFIG = {
   retryBackoff: (error: any, defaultBackoffMs: number): Promise<void> => {
@@ -172,6 +173,18 @@ const GRID_SIZING_RETRY = {
     statusCodesToRetry: [[429, 429]],
   },
 };
+/**
+ * A 429 is a rejection, so a create it answered made nothing and can be sent again on the quota
+ * schedule. A 5xx is not retried: the spreadsheet may exist, and a replay would make a second one.
+ */
+// its own object, so that widening grid sizing's retry never reaches a create
+const CREATE_RETRY = {
+  retryConfig: {
+    ...BATCH_UPDATE_RETRY.retryConfig,
+    statusCodesToRetry: [[429, 429]],
+  },
+};
+
 // what BATCH_UPDATE_RETRY's retryDelay and retryDelayMultiplier make gaxios wait; change together
 const GRID_SIZING_SERVER_ERROR_DELAYS_MS = [1_000, 2_000, 12_000];
 
@@ -645,7 +658,7 @@ export default class GoogleSheet {
           title,
         },
       },
-    });
+    }, CREATE_RETRY);
     if (sheet.spreadsheetId) {
       this.spreadsheetId = sheet.spreadsheetId;
     }

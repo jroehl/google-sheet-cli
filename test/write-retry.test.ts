@@ -462,7 +462,7 @@ describe('write retries (#467)', () => {
     expect(attempts()).to.deep.equal(['POST batchUpdate']);
   });
 
-  it('still does not replay spreadsheets.create, which would make a second spreadsheet', async () => {
+  it('does not replay spreadsheets.create after a 5xx, which may have made the spreadsheet', async () => {
     fake.failRequests(1, { path: CREATE, status: 503 });
 
     const { error } = await run(() => gsheet.addSpreadsheet('New'));
@@ -470,6 +470,27 @@ describe('write retries (#467)', () => {
     expect(error).to.be.instanceOf(Error);
     expect(error.status).to.equal(503);
     expect(attempts()).to.deep.equal(['POST create']);
+  });
+
+  it('creates a spreadsheet after a 429, which google answers without creating anything', async () => {
+    fake.failRequests(1, { path: CREATE, status: 429 });
+
+    const { error, value, delays } = await run(() => gsheet.addSpreadsheet('New'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(value.properties.title).to.equal('New');
+    expect(attempts()).to.deep.equal(['POST create', 'POST create']);
+    expect(delays).to.deep.equal([3000]);
+  });
+
+  it('gives up a create after three 429s', async () => {
+    fake.failRequests(Infinity, { path: CREATE, status: 429 });
+
+    const { error, delays } = await run(() => gsheet.addSpreadsheet('New'));
+
+    expect(error.status).to.equal(429);
+    expect(attempts()).to.deep.equal(Array(4).fill('POST create'));
+    expect(delays).to.deep.equal([3000, 12000, 48000]);
   });
 
   it('leaves reads on the retry they already had', async () => {
