@@ -1,0 +1,184 @@
+import { expect } from 'chai';
+import GoogleSheet from '../src/lib/google-sheet';
+import { FakeSheets } from './fake-sheets';
+
+/**
+ * #467. googleapis-common sets `retry: true` on every request, but gaxios only replays GET, HEAD,
+ * PUT, OPTIONS and DELETE, so a single 503 on a `spreadsheets.batchUpdate` POST failed the run:
+ * "The service is currently unavailable. at GoogleSheet.addWorksheet". These cases pin that every
+ * write going through `batchUpdate` survives a transient 429 or 5xx, that it still gives up, and
+ * that it is not replayed on anything else.
+ *
+ * Each failure is aimed at the POST itself. renameWorksheet, removeWorksheet and the grid sizing
+ * all look the worksheet up with a GET first, which gaxios already retried; a failure that landed
+ * there would let these cases pass without the fix.
+ */
+
+const SPREADSHEET_ID = 'fake-spreadsheet-id';
+const SHEET = 'Data';
+const BATCH_UPDATE = /:batchUpdate$/;
+const CREATE = /^\/v4\/spreadsheets$/;
+
+interface Attempt {
+  delays: number[];
+  error?: any;
+  value?: any;
+}
+
+/**
+ * Run a call with every `setTimeout` collapsed to no wait, and report the waits it asked for.
+ * The same harness as test/quota-retry.test.ts: a successful request through `FakeSheets` sets no
+ * timer, so the delays recorded are the backoff and nothing else.
+ *
+ * @param {() => Promise<any>} fn
+ * @returns {Promise<Attempt>}
+ */
+const run = async (fn: () => Promise<any>): Promise<Attempt> => {
+  const delays: number[] = [];
+  const realSetTimeout = global.setTimeout;
+  const realWrite = process.stderr.write;
+  const collapsed: any = (handler: any, ms?: number, ...args: any[]) => {
+    delays.push(ms ?? 0);
+    return (realSetTimeout as any)(handler, 0, ...args);
+  };
+  Object.assign(collapsed, realSetTimeout);
+  (global as any).setTimeout = collapsed;
+  // the quota backoff announces itself on stderr; keep the test output clean
+  (process.stderr as any).write = (): boolean => true;
+  try {
+    return { delays, value: await fn() };
+  } catch (error) {
+    return { delays, error };
+  } finally {
+    (global as any).setTimeout = realSetTimeout;
+    (process.stderr as any).write = realWrite;
+  }
+};
+
+describe('write retries (#467)', () => {
+  const fake = new FakeSheets();
+  let gsheet: GoogleSheet;
+
+  /** method and kind of every request that reached the Sheets API, tokens excluded */
+  const attempts = (): string[] =>
+    fake.requests
+      .filter((it) => it.url.includes('/v4/spreadsheets'))
+      .map((it) => `${it.method} ${it.url.includes(':batchUpdate') ? 'batchUpdate' : it.method === 'POST' ? 'create' : 'call'}`);
+  const sheetTitles = (): string[] => [...(fake.spreadsheets.get(SPREADSHEET_ID)?.sheets ?? [])].map((it) => it.title);
+
+  before(() => fake.install());
+  after(() => fake.uninstall());
+
+  beforeEach(async () => {
+    fake.reset();
+    fake.addSpreadsheet(SPREADSHEET_ID, 'Retry spreadsheet', [{ title: SHEET, rowCount: 10, columnCount: 5 }]);
+    gsheet = new GoogleSheet(SPREADSHEET_ID);
+    await gsheet.authorize(fake.credentials);
+  });
+
+  it('adds a worksheet when the first batchUpdate gets a 503, the failure from the release run', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
+
+    const { error, value, delays } = await run(() => gsheet.addWorksheet('Added'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(value.properties.title).to.equal('Added');
+    expect(sheetTitles()).to.deep.equal([SHEET, 'Added']);
+    expect(attempts()).to.deep.equal(['POST batchUpdate', 'POST batchUpdate']);
+    // a 5xx keeps gaxios' own first delay; only a 429 gets the quota schedule
+    expect(delays).to.deep.equal([100]);
+  });
+
+  it('renames a worksheet when its batchUpdate gets a 500', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 500 });
+
+    const { error } = await run(() => gsheet.renameWorksheet(SHEET, 'Renamed'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(sheetTitles()).to.deep.equal(['Renamed']);
+    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'POST batchUpdate']);
+  });
+
+  it('removes a worksheet when its batchUpdate gets a 503', async () => {
+    fake.addSpreadsheet(SPREADSHEET_ID, 'Retry spreadsheet', [{ title: SHEET }, { title: 'Doomed' }]);
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
+
+    const { error } = await run(() => gsheet.removeWorksheet('Doomed'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(sheetTitles()).to.deep.equal([SHEET]);
+    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'POST batchUpdate']);
+  });
+
+  it('grows the grid and writes when the sizing batchUpdate gets a 503', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
+
+    const { error } = await run(() => gsheet.updateData([['past the grid']], { worksheetTitle: SHEET, minRow: 12, minCol: 1 }));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(fake.cell(SPREADSHEET_ID, SHEET, 'A12')).to.equal('past the grid');
+    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'POST batchUpdate', 'PUT call']);
+  });
+
+  it('waits out a 429 on a batchUpdate with the quota schedule', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 429 });
+
+    const { error, delays } = await run(() => gsheet.addWorksheet('Added'));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(sheetTitles()).to.deep.equal([SHEET, 'Added']);
+    expect(delays).to.deep.equal([3000]);
+  });
+
+  it('gives up after three retries of a 503 and fails with the message google sent', async () => {
+    fake.failRequests(Infinity, { path: BATCH_UPDATE, status: 503 });
+
+    const { error } = await run(() => gsheet.addWorksheet('Added'));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.message).to.contain('The service is currently unavailable.');
+    expect(error.status).to.equal(503);
+    expect(attempts()).to.deep.equal(Array(4).fill('POST batchUpdate'));
+    expect(sheetTitles()).to.deep.equal([SHEET]);
+  });
+
+  it('does not replay a batchUpdate the api refused as invalid', async () => {
+    const { error } = await run(() => gsheet.addWorksheet(SHEET));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.message).to.contain('already exists');
+    expect(attempts()).to.deep.equal(['POST batchUpdate']);
+  });
+
+  it('fails loudly, not twice, when google applied the batch and then answered 503', async () => {
+    // The one case a replayed batchUpdate can get wrong: the sheet was added, the client never
+    // heard. The replay is refused rather than carried out a second time.
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
+
+    const { error } = await run(() => gsheet.addWorksheet('Added'));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.message).to.contain('A sheet with the name "Added" already exists');
+    expect(sheetTitles()).to.deep.equal([SHEET, 'Added']);
+    expect(attempts()).to.deep.equal(['POST batchUpdate', 'POST batchUpdate']);
+  });
+
+  it('still does not replay spreadsheets.create, which would make a second spreadsheet', async () => {
+    fake.failRequests(1, { path: CREATE, status: 503 });
+
+    const { error } = await run(() => gsheet.addSpreadsheet('New'));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.status).to.equal(503);
+    expect(attempts()).to.deep.equal(['POST create']);
+  });
+
+  it('leaves reads on the retry they already had', async () => {
+    fake.failRequests(1, { method: 'GET', path: /^\/v4\/spreadsheets\/[^/]+$/, status: 503 });
+
+    const { error } = await run(() => gsheet.getSpreadsheet());
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(attempts()).to.deep.equal(['GET call', 'GET call']);
+  });
+});

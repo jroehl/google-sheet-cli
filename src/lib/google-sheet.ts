@@ -79,12 +79,10 @@ const QUOTA_BACKOFF_MS = [3_000, 12_000, 48_000];
  * retries - so no request that fails today starts being retried, and a request that succeeds
  * never reaches any of this. A rejection that is not a 429 keeps gaxios' own delay.
  *
- * That leaves one gap on purpose: gaxios retries GET, HEAD, PUT, OPTIONS and DELETE, so
- * `spreadsheets.get` and `values.update` are covered but the POSTs - `spreadsheets.batchUpdate`
- * and `values.append` - are not. A 429 is a rejection rather than a half-done write, so those
- * would be safe to replay, but the method list is also what stops a non-idempotent write from
- * being replayed after a 5xx, and narrowing it to the quota case is a bigger change than this
- * one is meant to be.
+ * gaxios only retries GET, HEAD, PUT, OPTIONS and DELETE, so this alone covers `spreadsheets.get`
+ * and `values.update` but no POST. The `batchUpdate` calls opt in one by one with
+ * `BATCH_UPDATE_RETRY`; `spreadsheets.create` stays out, because a create Google carried out
+ * before answering with a 5xx would be replayed into a second spreadsheet.
  */
 const RETRY_CONFIG = {
   retryBackoff: (error: any, defaultBackoffMs: number): Promise<void> => {
@@ -95,6 +93,32 @@ const RETRY_CONFIG = {
     // A silent 48 second pause is indistinguishable from a hang, so say what is being waited for.
     if (quota) warn(`quota exceeded, retrying in ${Math.round(ms / 1000)}s (attempt ${attempt} of ${QUOTA_BACKOFF_MS.length})`);
     return new Promise((resolve) => setTimeout(resolve, ms));
+  },
+};
+
+/**
+ * Per-request options that let a `spreadsheets.batchUpdate` POST be retried on 429 and 5xx (#467).
+ *
+ * A single transient 503 on `addWorksheet` failed a whole release run, because POST is not in
+ * gaxios' default method list. googleapis-common deep-merges these options over the client's, so
+ * `RETRY_CONFIG.retryBackoff` - and with it the quota schedule - still decides how long to wait.
+ *
+ * The status list is spelled out rather than left to gaxios' default, which would also replay
+ * 1xx and 408, and `noResponseRetries` is 0: a request that got no answer may have been carried
+ * out, and only a status says it was not. A batch is applied whole or not at all, so the one case
+ * left is a batch Google applied and then answered with a 5xx. Its replay is not silent:
+ * `addSheet` and `deleteSheet` fail on the sheet that is already there or already gone, and
+ * `appendDimension` grows the grid a second time, which leaves spare rows and columns but no data
+ * out of place.
+ */
+const BATCH_UPDATE_RETRY = {
+  retryConfig: {
+    httpMethodsToRetry: ['POST'],
+    statusCodesToRetry: [
+      [429, 429],
+      [500, 599],
+    ],
+    noResponseRetries: 0,
   },
 };
 
@@ -412,7 +436,7 @@ export default class GoogleSheet {
     await this.sheets.spreadsheets.batchUpdate({
       spreadsheetId: spreadsheetId || this.spreadsheetId,
       requestBody: { requests },
-    });
+    }, BATCH_UPDATE_RETRY);
   }
 
   /**
@@ -437,7 +461,7 @@ export default class GoogleSheet {
           },
         ],
       },
-    });
+    }, BATCH_UPDATE_RETRY);
     const sheet = response.data.replies?.[0]?.addSheet;
     this.worksheetTitle = sheet?.properties?.title;
     return sheet;
@@ -464,7 +488,7 @@ export default class GoogleSheet {
           },
         ],
       },
-    });
+    }, BATCH_UPDATE_RETRY);
     this.worksheetTitle = '';
   }
 
@@ -494,7 +518,7 @@ export default class GoogleSheet {
           },
         ],
       },
-    });
+    }, BATCH_UPDATE_RETRY);
     this.worksheetTitle = newTitle;
   }
 

@@ -218,6 +218,34 @@ const formatRange = (title: string, startRow: number, startCol: number, endRow?:
  * client turns into the error a caller sees, so a test asserting on the message is asserting on
  * Google's.
  */
+/**
+ * What Google answers when the backend is briefly down, the error a release run died on (#467):
+ * "The service is currently unavailable." with HTTP 503 and status `UNAVAILABLE`.
+ *
+ * @param {number} status
+ * @returns {FakeResponse}
+ */
+const serverError = (status: number): FakeResponse => ({
+  status,
+  body: {
+    error: {
+      code: status,
+      message: status === 503 ? 'The service is currently unavailable.' : 'Internal error encountered.',
+      status: status === 503 ? 'UNAVAILABLE' : 'INTERNAL',
+    },
+  },
+});
+
+/** A failure `failRequests` set up: which requests it hits, what they get, and how often */
+interface InjectedFailure {
+  method: string;
+  path: RegExp;
+  status: number;
+  /** carry the request out before failing it, as a backend does that commits and then errors */
+  apply: boolean;
+  timesLeft: number;
+}
+
 const QUOTA_REJECTION: FakeResponse = {
   status: 429,
   body: {
@@ -238,6 +266,7 @@ export class FakeSheets {
   private nextSheetId = 100;
   private nextSpreadsheetId = 1;
   private quotaRejectionsLeft = 0;
+  private failures: InjectedFailure[] = [];
   private originalHttpsRequest?: Function;
   private originalHttpRequest?: Function;
 
@@ -289,6 +318,25 @@ export class FakeSheets {
     this.spreadsheets.clear();
     this.requests.length = 0;
     this.quotaRejectionsLeft = 0;
+    this.failures = [];
+  }
+
+  /**
+   * Answer the next `times` Sheets requests that match `method` and `path` with a server error,
+   * and serve the real handler again after that. Matching on the request rather than taking the
+   * next one of any kind matters for the writes that look the worksheet up first: a failure
+   * consumed by that GET would pass a test of the POST's retry whether it retried or not.
+   *
+   * `apply` carries the request out before answering with the error, which is the one case a
+   * retried write can go wrong in: the backend committed, the client never heard.
+   *
+   * @param {number} times
+   * @param {{ method?: string; path: RegExp; status?: number; apply?: boolean }} match
+   * @returns {void}
+   * @memberof FakeSheets
+   */
+  failRequests(times: number, { method = 'POST', path, status = 503, apply = false }: { method?: string; path: RegExp; status?: number; apply?: boolean }): void {
+    this.failures.push({ method: method.toUpperCase(), path, status, apply, timesLeft: times });
   }
 
   /**
@@ -470,6 +518,27 @@ export class FakeSheets {
 
     const path = decodeURIComponent(parsed.pathname);
 
+    const failure = this.failures.find((it) => it.timesLeft > 0 && it.method === method && it.path.test(path));
+    if (failure) {
+      failure.timesLeft--;
+      if (failure.apply) this.route(method, path, body, parsed);
+      return serverError(failure.status);
+    }
+
+    return this.route(method, path, body, parsed);
+  }
+
+  /**
+   * Answer one Sheets request out of the in-memory state
+   *
+   * @param {string} method
+   * @param {string} path
+   * @param {*} body
+   * @param {URL} parsed
+   * @returns {FakeResponse}
+   * @memberof FakeSheets
+   */
+  private route(method: string, path: string, body: any, parsed: URL): FakeResponse {
     if (method === 'POST' && path === '/v4/spreadsheets') return this.createSpreadsheet(body);
 
     const batch = path.match(/^\/v4\/spreadsheets\/([^/]+):batchUpdate$/);
