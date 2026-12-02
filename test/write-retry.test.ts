@@ -117,7 +117,32 @@ describe('write retries (#467)', () => {
 
     expect(error, error?.message).to.equal(undefined);
     expect(fake.cell(SPREADSHEET_ID, SHEET, 'A12')).to.equal('past the grid');
+    // the grid is read back before the sizing is sent again
+    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'GET call', 'POST batchUpdate', 'PUT call']);
+    expect(fake.worksheet(SPREADSHEET_ID, SHEET).rowCount).to.equal(12);
+  });
+
+  it('replays a grid sizing refused with a 429 on the quota schedule, without reading the grid back', async () => {
+    fake.failRequests(1, { path: BATCH_UPDATE, status: 429 });
+
+    const { error, delays } = await run(() => gsheet.updateData([['past the grid']], { worksheetTitle: SHEET, minRow: 12, minCol: 1 }));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(fake.cell(SPREADSHEET_ID, SHEET, 'A12')).to.equal('past the grid');
     expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'POST batchUpdate', 'PUT call']);
+    expect(delays).to.deep.equal([3000]);
+  });
+
+  it('gives up a grid sizing after three 503s, with the same waits as any other batch', async () => {
+    fake.failRequests(Infinity, { path: BATCH_UPDATE, status: 503 });
+
+    const { error, delays } = await run(() => gsheet.updateData([['past the grid']], { worksheetTitle: SHEET, minRow: 12, minCol: 1 }));
+
+    expect(error).to.be.instanceOf(Error);
+    expect(error.status).to.equal(503);
+    expect(attempts().filter((it) => it === 'POST batchUpdate')).to.have.length(4);
+    expect(attempts()).to.not.include('PUT call');
+    expect(delays).to.deep.equal([1000, 2000, 12000]);
   });
 
   it('waits out a 429 on a batchUpdate with the quota schedule', async () => {
@@ -218,27 +243,16 @@ describe('write retries (#467)', () => {
     expect(sheetTitles()).to.deep.equal([SHEET]);
   });
 
-  it('grows the grid twice and still writes the data in place when google applied the sizing before its 503', async () => {
+  it('grows the grid once when google applied the sizing before its 503', async () => {
+    // appendDimension is relative: a blind replay would add the rows a second time
     fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
 
     const { error } = await run(() => gsheet.updateData([['past the grid']], { worksheetTitle: SHEET, minRow: 12, minCol: 1 }));
 
     expect(error, error?.message).to.equal(undefined);
     expect(fake.cell(SPREADSHEET_ID, SHEET, 'A12')).to.equal('past the grid');
-    expect(fake.cell(SPREADSHEET_ID, SHEET, 'A13')).to.equal('');
-    // the replayed appendDimension adds its rows a second time: spare rows, nothing moved
-    expect(fake.worksheet(SPREADSHEET_ID, SHEET).rowCount).to.equal(14);
-  });
-
-  it('writes when google grew the grid before its 503 and refused the replay, as it does near the size limit', async () => {
-    fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
-    fake.failRequests(1, { path: BATCH_UPDATE, status: 400 });
-
-    const { error } = await run(() => gsheet.updateData([['past the grid']], { worksheetTitle: SHEET, minRow: 12, minCol: 1 }));
-
-    expect(error, error?.message).to.equal(undefined);
-    expect(fake.cell(SPREADSHEET_ID, SHEET, 'A12')).to.equal('past the grid');
-    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'POST batchUpdate', 'GET call', 'PUT call']);
+    expect(fake.worksheet(SPREADSHEET_ID, SHEET).rowCount).to.equal(12);
+    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'GET call', 'PUT call']);
   });
 
   it('still fails a grid sizing refused after a 503 that did not grow the grid', async () => {

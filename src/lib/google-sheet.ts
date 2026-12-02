@@ -136,10 +136,8 @@ const BATCH_UPDATE_RETRY = {
  * 400 for an operation that may have happened. Knowing a 5xx came first lets the caller say so,
  * or check the outcome where the spreadsheet can tell.
  *
- * A replayed `appendDimension` usually succeeds and grows the grid a second time. That leaves
- * spare rows or columns and no data out of place, and replacing it with an absolute size would
- * change the requests test/grid-growth.test.ts pins. Near the spreadsheet's size limit the replay
- * is refused instead, which `ensureGridSize` settles by reading the grid back.
+ * `appendDimension` is relative, so its replay would grow the grid a second time instead of being
+ * refused. `ensureGridSize` therefore does not use this; see `GRID_SIZING_RETRY`.
  *
  * @returns {{ options: { retryConfig: typeof BATCH_UPDATE_RETRY.retryConfig & { onRetryAttempt: (error: any) => void } }; replayedAfterServerError: () => boolean }}
  */
@@ -157,6 +155,21 @@ const batchUpdateRetry = () => {
     replayedAfterServerError: (): boolean => serverError,
   };
 };
+
+/**
+ * Grid sizing retries a 429 like any other batch, but handles a 5xx itself. A 429 is a rejection,
+ * while a 5xx may follow a batch Google applied, and replaying a relative `appendDimension` then
+ * grows the grid twice: spare cells that count against the spreadsheet's size limit. So after a
+ * 5xx `ensureGridSize` waits, reads the grid back and appends only what is still missing. The
+ * waits are the ones `BATCH_UPDATE_RETRY` gives every other batch.
+ */
+const GRID_SIZING_RETRY = {
+  retryConfig: {
+    ...BATCH_UPDATE_RETRY.retryConfig,
+    statusCodesToRetry: [[429, 429]],
+  },
+};
+const GRID_SIZING_SERVER_ERROR_DELAYS_MS = [1_000, 2_000, 12_000];
 
 /**
  * GoogleSheet helper class for CRUD operations
@@ -459,29 +472,32 @@ export default class GoogleSheet {
    * @memberof GoogleSheet
    */
   private async ensureGridSize(sheet: sheets_v4.Schema$Sheet, neededRows: number, neededCols: number, spreadsheetId?: string): Promise<void> {
-    const { rowCount, columnCount } = sheet.properties?.gridProperties || {};
-    const rows = rowCount ?? 0;
-    const cols = columnCount ?? 0;
     const sheetId = sheet.properties?.sheetId;
+    let grid = sheet.properties?.gridProperties;
 
-    const requests: sheets_v4.Schema$Request[] = [];
-    if (neededRows > rows) requests.push({ appendDimension: { sheetId, dimension: 'ROWS', length: neededRows - rows } });
-    if (neededCols > cols) requests.push({ appendDimension: { sheetId, dimension: 'COLUMNS', length: neededCols - cols } });
-    if (!requests.length) return;
+    for (let serverErrors = 0; ; serverErrors++) {
+      const rows = grid?.rowCount ?? 0;
+      const cols = grid?.columnCount ?? 0;
+      const requests: sheets_v4.Schema$Request[] = [];
+      if (neededRows > rows) requests.push({ appendDimension: { sheetId, dimension: 'ROWS', length: neededRows - rows } });
+      if (neededCols > cols) requests.push({ appendDimension: { sheetId, dimension: 'COLUMNS', length: neededCols - cols } });
+      if (!requests.length) return;
 
-    const retry = batchUpdateRetry();
-    try {
-      await this.sheets.spreadsheets.batchUpdate({
-        spreadsheetId: spreadsheetId || this.spreadsheetId,
-        requestBody: { requests },
-      }, retry.options);
-    } catch (error: any) {
-      // A replay refused after a 5xx, near the size limit: the first attempt may already have
-      // grown the grid enough, and only the grid itself can say so.
-      if (!(retry.replayedAfterServerError() && error?.status === 400) || sheetId === undefined || sheetId === null) throw error;
-      const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
-      const grid = current.find((it) => it.properties?.sheetId === sheetId)?.properties?.gridProperties;
-      if ((grid?.rowCount ?? 0) < neededRows || (grid?.columnCount ?? 0) < neededCols) throw error;
+      try {
+        await this.sheets.spreadsheets.batchUpdate({
+          spreadsheetId: spreadsheetId || this.spreadsheetId,
+          requestBody: { requests },
+        }, GRID_SIZING_RETRY);
+        return;
+      } catch (error: any) {
+        const delay = GRID_SIZING_SERVER_ERROR_DELAYS_MS[serverErrors];
+        if (!(error?.status >= 500) || delay === undefined || sheetId === undefined || sheetId === null) throw error;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
+        const found = current.find((it) => it.properties?.sheetId === sheetId);
+        if (!found) throw error;
+        grid = found.properties?.gridProperties;
+      }
     }
   }
 
