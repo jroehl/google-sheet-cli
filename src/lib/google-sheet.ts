@@ -105,13 +105,13 @@ const RETRY_CONFIG = {
  * That merge combines arrays index by index, so `RETRY_CONFIG` must not set either list itself:
  * `['POST']` would only overwrite its first entry.
  *
- * The status list is spelled out rather than left to gaxios' default, which would also replay
- * 1xx and 408, and `noResponseRetries` is 0: a request that got no answer may have been carried
- * out, and only a status says it was not. A batch is applied whole or not at all, so the one case
- * left is a batch Google applied and then answered with a 5xx. Its replay is not silent:
- * `addSheet` and `deleteSheet` fail on the sheet that is already there or already gone, and
- * `appendDimension` grows the grid a second time, which leaves spare rows and columns but no data
- * out of place.
+ * The status list is spelled out, since gaxios' default would also replay 1xx and 408, and
+ * `noResponseRetries` is 0: a request that got no answer may have been carried out, and only a
+ * status says it was not.
+ *
+ * A 5xx waits 1s, 2s and 12s, where gaxios' default of 100ms, 500ms and 1.5s gave up 2.1s after
+ * the first 503, short enough that a backend hiccup of a few seconds still failed the run. A 429
+ * keeps the quota schedule, which `retryBackoff` picks by status.
  */
 const BATCH_UPDATE_RETRY = {
   retryConfig: {
@@ -121,7 +121,35 @@ const BATCH_UPDATE_RETRY = {
       [500, 599],
     ],
     noResponseRetries: 0,
+    retryDelay: 1_000,
+    retryDelayMultiplier: 5,
   },
+};
+
+/**
+ * `BATCH_UPDATE_RETRY` for one call, plus whether that call was answered with a 5xx before it
+ * was replayed.
+ *
+ * A batch is applied whole or not at all, so the one case a replay gets wrong is a batch Google
+ * applied and then answered with a 5xx: the replay of an `addSheet` or `deleteSheet` is then
+ * refused, because the sheet is already there or already gone, and the caller would see a 400 for
+ * an operation that happened. Knowing a 5xx came first lets the caller check the outcome instead.
+ *
+ * @returns {{ options: typeof BATCH_UPDATE_RETRY; replayedAfterServerError: () => boolean }}
+ */
+const batchUpdateRetry = () => {
+  let serverError = false;
+  return {
+    options: {
+      retryConfig: {
+        ...BATCH_UPDATE_RETRY.retryConfig,
+        onRetryAttempt: (error: any): void => {
+          if (error?.response?.status >= 500) serverError = true;
+        },
+      },
+    },
+    replayedAfterServerError: (): boolean => serverError,
+  };
 };
 
 /**
@@ -450,21 +478,30 @@ export default class GoogleSheet {
    * @memberof GoogleSheet
    */
   async addWorksheet(title: string, spreadsheetId?: string): Promise<sheets_v4.Schema$Sheet | undefined> {
-    const response = await this.sheets.spreadsheets.batchUpdate({
-      spreadsheetId: spreadsheetId || this.spreadsheetId,
-      requestBody: {
-        requests: [
-          {
-            addSheet: {
-              properties: {
-                title,
+    const retry = batchUpdateRetry();
+    let sheet: sheets_v4.Schema$Sheet | undefined;
+    try {
+      const response = await this.sheets.spreadsheets.batchUpdate({
+        spreadsheetId: spreadsheetId || this.spreadsheetId,
+        requestBody: {
+          requests: [
+            {
+              addSheet: {
+                properties: {
+                  title,
+                },
               },
             },
-          },
-        ],
-      },
-    }, BATCH_UPDATE_RETRY);
-    const sheet = response.data.replies?.[0]?.addSheet;
+          ],
+        },
+      }, retry.options);
+      sheet = response.data.replies?.[0]?.addSheet;
+    } catch (error: any) {
+      // The first attempt added the sheet and its answer was lost to a 5xx; the replay found it.
+      if (!(retry.replayedAfterServerError() && error?.status === 400 && /already exists/.test(error?.message))) throw error;
+      warn(`worksheet "${title}" was added by an attempt that was answered with a server error`);
+      sheet = await this.getWorksheet(title, spreadsheetId);
+    }
     this.worksheetTitle = sheet?.properties?.title;
     return sheet;
   }
@@ -479,18 +516,26 @@ export default class GoogleSheet {
    */
   async removeWorksheet(title: string, spreadsheetId?: string): Promise<void> {
     const sheet = await this.getWorksheet(title, spreadsheetId);
-    await this.sheets.spreadsheets.batchUpdate({
-      spreadsheetId: spreadsheetId || this.spreadsheetId,
-      requestBody: {
-        requests: [
-          {
-            deleteSheet: {
-              sheetId: sheet.properties?.sheetId || -1,
+    const retry = batchUpdateRetry();
+    try {
+      await this.sheets.spreadsheets.batchUpdate({
+        spreadsheetId: spreadsheetId || this.spreadsheetId,
+        requestBody: {
+          requests: [
+            {
+              deleteSheet: {
+                // `??`, not `||`: a spreadsheet's first worksheet has id 0
+                sheetId: sheet.properties?.sheetId ?? -1,
+              },
             },
-          },
-        ],
-      },
-    }, BATCH_UPDATE_RETRY);
+          ],
+        },
+      }, retry.options);
+    } catch (error: any) {
+      // The first attempt deleted the sheet and its answer was lost to a 5xx; the replay missed it.
+      if (!(retry.replayedAfterServerError() && error?.status === 400 && /No sheet with id/.test(error?.message))) throw error;
+      warn(`worksheet "${title}" was removed by an attempt that was answered with a server error`);
+    }
     this.worksheetTitle = '';
   }
 
@@ -512,7 +557,7 @@ export default class GoogleSheet {
           {
             updateSheetProperties: {
               properties: {
-                sheetId: worksheet.properties?.sheetId || -1,
+                sheetId: worksheet.properties?.sheetId ?? -1,
                 title: newTitle,
               },
               fields: 'title',
