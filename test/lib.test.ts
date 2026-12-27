@@ -89,6 +89,9 @@ describe('lib', () => {
       ['A1:C', { worksheetTitle: undefined, minCol: 1, minRow: 1, maxCol: 3, maxRow: undefined }],
       ['AA10', { worksheetTitle: undefined, minCol: 27, minRow: 10, maxCol: 27, maxRow: 10 }],
       ['$B$2:$C$3', { worksheetTitle: undefined, minCol: 2, minRow: 2, maxCol: 3, maxRow: 3 }],
+      ['$A', { worksheetTitle: undefined, minCol: 1, minRow: undefined, maxCol: 1, maxRow: undefined }],
+      ['$5', { worksheetTitle: undefined, minCol: undefined, minRow: 5, maxCol: undefined, maxRow: 5 }],
+      ['A$5', { worksheetTitle: undefined, minCol: 1, minRow: 5, maxCol: 1, maxRow: 5 }],
     ];
 
     table.forEach(([range, expected]) => {
@@ -97,7 +100,7 @@ describe('lib', () => {
       });
     });
 
-    ['Sheet1', 'a1', "'unterminated!A1"].forEach((range) => {
+    ['Sheet1', 'a1', "'unterminated!A1", 'A$', '$A$', '5$', '$'].forEach((range) => {
       it(`rejects ${JSON.stringify(range)}`, async () => {
         expect(() => parseRange(range)).to.throw(`Invalid range "${range}"`);
       });

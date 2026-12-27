@@ -293,6 +293,17 @@ describe('grid growth (#611)', () => {
     expect(fake.cell(SPREADSHEET_ID, FULL, 'A1')).to.equal('A1');
   });
 
+  it('rejects a dangling absolute marker instead of writing to A1', async () => {
+    const id = 'dangling-absolute-spreadsheet';
+    fake.addSpreadsheet(id, 'Dangling absolute marker', [{ title: 'Tab' }]);
+    const sheet = new GoogleSheet(id, 'Tab');
+    await sheet.authorize(fake.credentials);
+    const error = await rejection(() => sheet.updateData([['x']], { worksheetTitle: 'Tab', range: 'A$' }));
+    expect(error).to.be.an.instanceOf(Error);
+    expect(error.message).to.equal('Invalid range "A$"');
+    expect(fake.cell(id, 'Tab', 'A1')).to.equal('');
+  });
+
   it('resolves unquoted range titles case-insensitively while preserving the remembered default', async () => {
     const id = 'range-title-case-spreadsheet';
     fake.addSpreadsheet(id, 'Range title case', [{ title: 'Main' }, { title: 'Tab' }]);

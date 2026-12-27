@@ -2,8 +2,12 @@ import { GoogleSheetCli } from './google-sheet';
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
-/** one A1 cell reference, with an optional column part and an optional row part */
-const A1_CELL = /^\$?([A-Z]+)?\$?(\d+)?$/;
+/**
+ * One A1 cell reference: an optional column (with its own "$" marker) and an optional
+ * row (with its own "$" marker), or a row on its own. Each "$" must precede the part
+ * it marks, so a dangling "$" (such as "A$") is not a cell reference.
+ */
+const A1_CELL = /^(?:\$?([A-Z]+)(\$?)(\d+)?|\$?(\d+))$/;
 
 /**
  * Get the longest array of array of arrays
@@ -71,10 +75,14 @@ export const aToCol = (label: string): number => {
  */
 const parseA1Notation = (a1Notation: string): { col?: number; row?: number } => {
   const match = a1Notation.match(A1_CELL);
-  if (!match || (!match[1] && !match[2])) throw new Error(`Unparseable cell reference "${a1Notation}"`);
+  // match[2] is the row's "$" marker and needs a row; match[4] is a row with no column.
+  if (!match || (match[2] && !match[3]) || (!match[1] && !match[4])) {
+    throw new Error(`Unparseable cell reference "${a1Notation}"`);
+  }
+  const row = match[3] || match[4];
   const parsed = {
     col: match[1] ? aToCol(match[1]) : undefined,
-    row: match[2] ? parseInt(match[2], 10) : undefined,
+    row: row ? parseInt(row, 10) : undefined,
   };
   // Row zero is not a cell coordinate: reject it instead of treating the falsy zero as omitted.
   if (parsed.row !== undefined && parsed.row < 1) {
