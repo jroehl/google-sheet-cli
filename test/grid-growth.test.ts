@@ -266,4 +266,57 @@ describe('grid growth (#611)', () => {
     expect(fake.cell(id, 'Tab', 'D5')).to.equal('named');
     expect(fake.cell(id, 'Main', 'ZZ1')).to.equal('');
   });
+  it('rejects named-range writes that exceed the named range endpoints', async () => {
+    const id = 'named-range-bounds-spreadsheet';
+    const spreadsheet = fake.addSpreadsheet(id, 'Named range bounds', [{ title: 'Tab' }]);
+    const tab = spreadsheet.sheets.find((sheet) => sheet.title === 'Tab')!;
+    spreadsheet.namedRanges = [
+      {
+        namedRangeId: 'named-range-bounds',
+        name: 'ZZ',
+        // D5:D6
+        range: { sheetId: tab.sheetId, startRowIndex: 4, endRowIndex: 6, startColumnIndex: 3, endColumnIndex: 4 },
+      },
+    ];
+    const bounded = new GoogleSheet(id, 'Tab');
+    await bounded.authorize(fake.credentials);
+    const error = await rejection(() =>
+      bounded.updateData([['r1'], ['r2'], ['r3']], { worksheetTitle: 'Tab', range: 'ZZ' })
+    );
+    expect(error.message).to.equal('data (3x1) does not fit range ZZ');
+    expect(fake.cell(id, 'Tab', 'D7')).to.equal('');
+
+    await bounded.updateData([['r1'], ['r2']], { worksheetTitle: 'Tab', range: 'ZZ' });
+    expect(fake.cell(id, 'Tab', 'D5')).to.equal('r1');
+    expect(fake.cell(id, 'Tab', 'D6')).to.equal('r2');
+  });
+
+  it('remembers an explicit worksheet title after a named-range write', async () => {
+    const id = 'named-range-title-spreadsheet';
+    const spreadsheet = fake.addSpreadsheet(id, 'Named range title', [{ title: 'Main' }, { title: 'Tab' }]);
+    const tab = spreadsheet.sheets.find((sheet) => sheet.title === 'Tab')!;
+    spreadsheet.namedRanges = [
+      {
+        namedRangeId: 'named-range-title',
+        name: 'ZZ',
+        range: { sheetId: tab.sheetId, startRowIndex: 4, endRowIndex: 5, startColumnIndex: 3, endColumnIndex: 4 },
+      },
+    ];
+    const namedSheet = new GoogleSheet(id, 'Tab');
+    await namedSheet.authorize(fake.credentials);
+    await namedSheet.getWorksheet('Main');
+    await namedSheet.updateData([['named']], { worksheetTitle: 'Tab', range: 'ZZ' });
+    expect(fake.cell(id, 'Tab', 'D5')).to.equal('named');
+
+    await namedSheet.updateData([['after']], { minRow: 2, minCol: 1 });
+    expect(fake.cell(id, 'Tab', 'A2')).to.equal('after');
+    expect(fake.cell(id, 'Main', 'A2')).to.equal('');
+  });
+
+  it('returns from an empty write with a known title before reading spreadsheet metadata', async () => {
+    fake.requests.length = 0;
+    const said = await stderrOf(() => gsheet.updateData([], { worksheetTitle: FULL, range: 'A1' }));
+    expect(said).to.contain('no rows to write');
+    expect(fake.requests).to.eql([]);
+  });
 });

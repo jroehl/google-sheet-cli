@@ -444,6 +444,14 @@ export default class GoogleSheet {
     // resolve and to grow. Growing the other one would add rows to a sheet nobody wrote to.
     const targetTitle = (quoted || contradicted ? rangeTitle : undefined) || options.worksheetTitle;
 
+    // A job that writes "whatever came in today" and finds nothing succeeded on every quiet day
+    // before 2.3.0, so an empty array stays a success. It just no longer costs a request: when a
+    // worksheet title is already known there is nothing to resolve, so return before any lookup.
+    if (Array.isArray(data) && data.every(Array.isArray) && !data.length && targetTitle) {
+      warn('no rows to write, nothing was sent to the spreadsheet');
+      return;
+    }
+
     // A bare range name may be a named range rather than A1 coordinates. Resolve it from the
     // spreadsheet before parseRange turns an uppercase name such as `ZZ` into column 702.
     const bareRange =
@@ -460,8 +468,6 @@ export default class GoogleSheet {
     if (!Array.isArray(data) || !data.every(Array.isArray)) {
       throw new Error('Check "data" property - has to be supplied as nested array ([["1", "2"], ["3", "4"]])');
     }
-    // A job that writes "whatever came in today" and finds nothing succeeded on every quiet day
-    // before 2.3.0, so an empty array stays a success. It just no longer costs a request.
     if (!data.length) {
       warn('no rows to write, nothing was sent to the spreadsheet');
       return;
@@ -475,9 +481,24 @@ export default class GoogleSheet {
       const startRowIndex = namedRange.startRowIndex ?? 0;
       const startColumnIndex = namedRange.startColumnIndex ?? 0;
       const { length: dataCols } = getLongestArray(data);
-      const endRowIndex = Math.max(namedRange.endRowIndex ?? 0, startRowIndex + data.length);
-      const endColumnIndex = Math.max(namedRange.endColumnIndex ?? 0, startColumnIndex + dataCols);
-      await this.ensureGridSize(sheet, endRowIndex, endColumnIndex, spreadsheetId);
+      // The named range's explicit endpoints are the permitted write rectangle, so data that
+      // would reach past them is refused instead of widening the filter over other cells.
+      const requiredEndRow = startRowIndex + data.length;
+      const requiredEndCol = startColumnIndex + dataCols;
+      const explicitEndRow = namedRange.endRowIndex ?? undefined;
+      const explicitEndCol = namedRange.endColumnIndex ?? undefined;
+      if (
+        (explicitEndRow !== undefined && requiredEndRow > explicitEndRow) ||
+        (explicitEndCol !== undefined && requiredEndCol > explicitEndCol)
+      ) {
+        throw new Error(`data (${data.length}x${dataCols}) does not fit range ${bareRange}`);
+      }
+      const writeEndRow = explicitEndRow ?? requiredEndRow;
+      const writeEndCol = explicitEndCol ?? requiredEndCol;
+      // Grid capacity is sized separately from the write rectangle, so the grid still holds
+      // the whole named range even when the data covers only part of it.
+      await this.ensureGridSize(sheet, Math.max(writeEndRow, requiredEndRow), Math.max(writeEndCol, requiredEndCol), spreadsheetId);
+      if (namedTitle) this.worksheetTitle = namedTitle;
       await this.sheets.spreadsheets.values.batchUpdateByDataFilter({
         spreadsheetId: spreadsheetId || this.spreadsheetId,
         requestBody: {
@@ -485,7 +506,13 @@ export default class GoogleSheet {
           data: [
             {
               dataFilter: {
-                gridRange: { sheetId, startRowIndex, endRowIndex, startColumnIndex, endColumnIndex },
+                gridRange: {
+                  sheetId,
+                  startRowIndex,
+                  endRowIndex: writeEndRow,
+                  startColumnIndex,
+                  endColumnIndex: writeEndCol,
+                },
               },
               values: data,
             },
@@ -494,7 +521,6 @@ export default class GoogleSheet {
       }, BATCH_UPDATE_RETRY);
       return;
     }
-
     if (!targetTitle) throw new Error('Specify worksheetTitle');
     const { rows, cols } = requiredGrid(data, options);
     // Only size a grid the write is going to land in, and only read the one being sized. With an
