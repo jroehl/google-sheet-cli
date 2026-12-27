@@ -148,9 +148,13 @@ export const parseRange = (range: string): Pick<GoogleSheetCli.QueryOptions, 'ma
   if (!a1Notation) return { worksheetTitle: worksheetTitle || undefined };
 
   try {
-    const [from, to] = a1Notation.split(':');
+    const segments = a1Notation.split(':');
+    // Only one colon is allowed in an A1 range; surplus segments must not be
+    // silently ignored and turned into a narrower write rectangle.
+    if (segments.length > 2) throw new Error(`Invalid range "${range}"`);
+    const [from, to] = segments;
     const start = parseA1Notation(from);
-    const end = a1Notation.includes(':') ? parseA1Notation(to) : undefined;
+    const end = segments.length === 2 ? parseA1Notation(to) : undefined;
 
     return {
       maxCol: end ? end.col : start.col,

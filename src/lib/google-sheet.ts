@@ -289,10 +289,17 @@ export default class GoogleSheet {
    * @returns {sheets_v4.Schema$Sheet}
    * @memberof GoogleSheet
    */
-  private worksheetFrom(spreadsheet: sheets_v4.Schema$Spreadsheet, title: string): sheets_v4.Schema$Sheet {
+  private worksheetFrom(
+    spreadsheet: sheets_v4.Schema$Spreadsheet,
+    title: string,
+    caseInsensitive = false
+  ): sheets_v4.Schema$Sheet {
     const { sheets = [], properties: { title: ssTitle = '' } = {} } = spreadsheet;
+    const wanted = title.toLowerCase();
 
-    const sheet = sheets.find(({ properties: { title: ws } = {} }) => ws === title);
+    const sheet = sheets.find(({ properties: { title: ws } = {} }) =>
+      caseInsensitive ? (ws ?? '').toLowerCase() === wanted : ws === title
+    );
     if (!sheet) throw new Error(`Sheet "${title}" not found in "${ssTitle}"`);
 
     this.worksheetTitle = sheet?.properties?.title;
@@ -479,7 +486,8 @@ export default class GoogleSheet {
     // 3.0.0 keeps the warning rather than turning it into a refusal: a refusal would break a
     // call every 2.x release completed, and every other break in that major is a platform
     // move. See test-docs/revive-v3.md for the decision.
-    const contradicted = Boolean(rangeTitle && namedTitle && rangeTitle !== namedTitle);
+    const sameTitle = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+    const contradicted = Boolean(rangeTitle && namedTitle && !sameTitle(rangeTitle, namedTitle));
     if (contradicted) {
       warn(`range "${options.range}" targets worksheet "${rangeTitle}" but worksheetTitle is "${namedTitle}"; writing to "${rangeTitle}", as 2.2.x did`);
     }
@@ -522,7 +530,8 @@ export default class GoogleSheet {
     let namedRange: sheets_v4.Schema$GridRange | undefined;
     if (bareRange) {
       const spreadsheet = await loadSpreadsheet();
-      namedRange = (spreadsheet.namedRanges ?? []).find((item) => item.name === bareRange)?.range ?? undefined;
+      const wanted = bareRange.toLowerCase();
+      namedRange = (spreadsheet.namedRanges ?? []).find((item) => item.name?.toLowerCase() === wanted)?.range ?? undefined;
     }
     if (!targetTitle && !namedRange) throw new Error('Specify worksheetTitle');
     if (!Array.isArray(data) || !data.every(Array.isArray)) {
@@ -589,7 +598,7 @@ export default class GoogleSheet {
     // asked about - and fetching it would fail a write that 2.2.0 completed, whenever the
     // remembered title has since been renamed away.
     let sheet: sheets_v4.Schema$Sheet | undefined;
-    if (!rangeTitle || rangeTitle === targetTitle) {
+    if (!rangeTitle || sameTitle(rangeTitle, targetTitle)) {
       sheet = await this.getWorksheet(targetTitle, spreadsheetId, snapshot);
       await this.ensureGridSize(sheet, rows, cols, spreadsheetId);
     }
@@ -607,7 +616,9 @@ export default class GoogleSheet {
       writeTitle = sheet?.properties?.title || writeTitle;
     } else if (!sheet) {
       const remembered = this.worksheetTitle;
-      sheet = await this.getWorksheet(rangeTitle || targetTitle, spreadsheetId, snapshot);
+      const spreadsheet = await loadSpreadsheet();
+      // An unquoted range title follows Sheets' case-insensitive title matching.
+      sheet = this.worksheetFrom(spreadsheet, rangeTitle || targetTitle, Boolean(rangeTitle));
       // Looking up the range's sheet must not adopt it as the remembered default.
       this.worksheetTitle = remembered;
     }

@@ -266,6 +266,47 @@ describe('grid growth (#611)', () => {
     expect(fake.cell(id, 'Tab', 'D5')).to.equal('named');
     expect(fake.cell(id, 'Main', 'ZZ1')).to.equal('');
   });
+  it('matches named-range names case-insensitively before parsing them as coordinates', async () => {
+    const id = 'named-range-case-spreadsheet';
+    const spreadsheet = fake.addSpreadsheet(id, 'Named range case', [{ title: 'Main' }, { title: 'Tab' }]);
+    const tab = spreadsheet.sheets.find((sheet) => sheet.title === 'Tab')!;
+    spreadsheet.namedRanges = [
+      {
+        namedRangeId: 'named-range-case',
+        name: 'zz',
+        range: { sheetId: tab.sheetId, startRowIndex: 4, endRowIndex: 5, startColumnIndex: 3, endColumnIndex: 4 },
+      },
+    ];
+    const namedSheet = new GoogleSheet(id, 'Main');
+    await namedSheet.authorize(fake.credentials);
+    await namedSheet.updateData([['named']], { worksheetTitle: 'Main', range: 'ZZ' });
+    expect(fake.cell(id, 'Tab', 'D5')).to.equal('named');
+    expect(fake.cell(id, 'Main', 'ZZ1')).to.equal('');
+  });
+
+  it('rejects surplus A1 range segments before converting to a grid range', async () => {
+    const error = await rejection(() =>
+      gsheet.updateData([['x']], { worksheetTitle: FULL, range: `'${FULL}'!A1:B2:C3` })
+    );
+    expect(error).to.be.an.instanceOf(Error);
+    expect(error.message).to.equal(`Invalid range "'${FULL}'!A1:B2:C3"`);
+    expect(fake.cell(SPREADSHEET_ID, FULL, 'A1')).to.equal('A1');
+  });
+
+  it('resolves unquoted range titles case-insensitively while preserving the remembered default', async () => {
+    const id = 'range-title-case-spreadsheet';
+    fake.addSpreadsheet(id, 'Range title case', [{ title: 'Main' }, { title: 'Tab' }]);
+    const sheet = new GoogleSheet(id, 'Main');
+    await sheet.authorize(fake.credentials);
+    await sheet.getWorksheet('Main');
+    await sheet.updateData([['written']], { range: 'tab!A1' });
+    expect(fake.cell(id, 'Tab', 'A1')).to.equal('written');
+    expect(fake.cell(id, 'Main', 'A1')).to.equal('');
+    await sheet.updateData([['remembered']], { minRow: 2, minCol: 1 });
+    expect(fake.cell(id, 'Main', 'A2')).to.equal('remembered');
+    expect(fake.cell(id, 'Tab', 'A2')).to.equal('');
+  });
+
   it('rejects named-range writes that exceed the named range endpoints', async () => {
     const id = 'named-range-bounds-spreadsheet';
     const spreadsheet = fake.addSpreadsheet(id, 'Named range bounds', [{ title: 'Tab' }]);
