@@ -203,6 +203,12 @@ export const getRange = (options: GoogleSheetCli.QueryOptions = {}): string => {
  */
 export const gridRangeFor = (data: GoogleSheetCli.RawData, options: GoogleSheetCli.QueryOptions, sheetId: number): { sheetId: number; startRowIndex: number; endRowIndex: number; startColumnIndex: number; endColumnIndex: number } => {
   const parsed = options.range ? parseRange(options.range) : {};
+  // An explicit range that names neither a worksheet nor any cell, row or column is not an
+  // omitted range: reject it instead of treating it like the default top-left cell.
+  const hasCoordinates = [parsed.minCol, parsed.maxCol, parsed.minRow, parsed.maxRow].some((value) => value !== undefined);
+  if (options.range && !parsed.worksheetTitle && !hasCoordinates) {
+    throw new Error(`Invalid range "${options.range}"`);
+  }
   // An explicit range ignores options.minRow/minCol, as getRange does. Its
   // omitted start dimension defaults to 1 rather than borrowing those options.
   const startRow = options.range ? (parsed.minRow || 1) : (options.minRow || 1);

@@ -131,6 +131,31 @@ const BATCH_UPDATE_RETRY = {
 };
 
 /**
+ * Retry options for a fixed-range values write (`values.batchUpdateByDataFilter`).
+ *
+ * Replacing the same cells with the same values is idempotent, so a POST may be replayed after
+ * a connection reset or a 408 as well as a 429 or 5xx: the values.update PUT this replaced was
+ * retried on those by gaxios' defaults. POST is enabled while the status list and
+ * `noResponseRetries` keep those transport retries, and `retryBackoff` still gives a 429 the
+ * quota schedule.
+ */
+const VALUE_WRITE_RETRY = {
+  retryConfig: {
+    httpMethodsToRetry: ['POST'],
+    statusCodesToRetry: [
+      [100, 199],
+      [408, 408],
+      [429, 429],
+      [500, 599],
+    ],
+    noResponseRetries: 2,
+    // these two produce 1s, 2s, 12s, the same schedule as BATCH_UPDATE_RETRY
+    retryDelay: 1_000,
+    retryDelayMultiplier: 5,
+  },
+};
+
+/**
  * `BATCH_UPDATE_RETRY` for one call, plus whether that call was answered with a 5xx before it
  * was replayed.
  *
@@ -242,11 +267,30 @@ export default class GoogleSheet {
    *
    * @param {string} title
    * @param {string} [spreadsheetId]
+   * @param {{ spreadsheet?: sheets_v4.Schema$Spreadsheet }} [snapshot] shared metadata cache
    * @returns {Promise<sheets_v4.Schema$Sheet>}
    * @memberof GoogleSheet
    */
-  async getWorksheet(title: string, spreadsheetId?: string): Promise<sheets_v4.Schema$Sheet> {
-    const { sheets = [], properties: { title: ssTitle = '' } = {} } = await this.getSpreadsheet(spreadsheetId);
+  async getWorksheet(
+    title: string,
+    spreadsheetId?: string,
+    snapshot?: { spreadsheet?: sheets_v4.Schema$Spreadsheet }
+  ): Promise<sheets_v4.Schema$Sheet> {
+    const spreadsheet = snapshot?.spreadsheet ?? (await this.getSpreadsheet(spreadsheetId));
+    if (snapshot) snapshot.spreadsheet = spreadsheet;
+    return this.worksheetFrom(spreadsheet, title);
+  }
+
+  /**
+   * Find a worksheet in an already fetched spreadsheet and remember it as the current title.
+   *
+   * @param {sheets_v4.Schema$Spreadsheet} spreadsheet
+   * @param {string} title
+   * @returns {sheets_v4.Schema$Sheet}
+   * @memberof GoogleSheet
+   */
+  private worksheetFrom(spreadsheet: sheets_v4.Schema$Spreadsheet, title: string): sheets_v4.Schema$Sheet {
+    const { sheets = [], properties: { title: ssTitle = '' } = {} } = spreadsheet;
 
     const sheet = sheets.find(({ properties: { title: ws } = {} }) => ws === title);
     if (!sheet) throw new Error(`Sheet "${title}" not found in "${ssTitle}"`);
@@ -452,17 +496,33 @@ export default class GoogleSheet {
       return;
     }
 
+    // An explicit range that names neither a worksheet nor any cell, row or column (for
+    // example `!`) is not an omitted range: reject it before the grid resolver defaults to A1.
+    if (options.range && !rangeTitle) {
+      const parsedRange = parseRange(options.range);
+      const hasCoordinates = [parsedRange.minCol, parsedRange.maxCol, parsedRange.minRow, parsedRange.maxRow].some(
+        (value) => value !== undefined
+      );
+      if (!parsedRange.worksheetTitle && !hasCoordinates) throw new Error(`Invalid range "${options.range}"`);
+    }
+
     // A bare range name may be a named range rather than A1 coordinates. Resolve it from the
     // spreadsheet before parseRange turns an uppercase name such as `ZZ` into column 702.
     const bareRange =
       options.range && !options.range.includes('!') && !options.range.includes(':') && !/^['"]/.test(options.range)
         ? options.range
         : undefined;
-    let namedSpreadsheet: sheets_v4.Schema$Spreadsheet | undefined;
+    // One metadata snapshot serves the named-range lookup, the sheet lookup and, for a
+    // sheet-less range, the choice of destination worksheet.
+    const snapshot: { spreadsheet?: sheets_v4.Schema$Spreadsheet } = {};
+    const loadSpreadsheet = async (): Promise<sheets_v4.Schema$Spreadsheet> => {
+      if (!snapshot.spreadsheet) snapshot.spreadsheet = await this.getSpreadsheet(spreadsheetId);
+      return snapshot.spreadsheet;
+    };
     let namedRange: sheets_v4.Schema$GridRange | undefined;
     if (bareRange) {
-      namedSpreadsheet = await this.getSpreadsheet(spreadsheetId);
-      namedRange = (namedSpreadsheet.namedRanges ?? []).find((item) => item.name === bareRange)?.range ?? undefined;
+      const spreadsheet = await loadSpreadsheet();
+      namedRange = (spreadsheet.namedRanges ?? []).find((item) => item.name === bareRange)?.range ?? undefined;
     }
     if (!targetTitle && !namedRange) throw new Error('Specify worksheetTitle');
     if (!Array.isArray(data) || !data.every(Array.isArray)) {
@@ -476,7 +536,7 @@ export default class GoogleSheet {
     if (namedRange) {
       const sheetId = namedRange.sheetId;
       if (sheetId === undefined || sheetId === null) throw new Error(`Named range "${bareRange}" has no sheet id`);
-      const sheet = (namedSpreadsheet?.sheets ?? []).find((item) => item.properties?.sheetId === sheetId);
+      const sheet = (snapshot.spreadsheet?.sheets ?? []).find((item) => item.properties?.sheetId === sheetId);
       if (!sheet) throw new Error(`Worksheet for named range "${bareRange}" not found`);
       const startRowIndex = namedRange.startRowIndex ?? 0;
       const startColumnIndex = namedRange.startColumnIndex ?? 0;
@@ -518,7 +578,7 @@ export default class GoogleSheet {
             },
           ],
         },
-      }, BATCH_UPDATE_RETRY);
+      }, VALUE_WRITE_RETRY);
       return;
     }
     if (!targetTitle) throw new Error('Specify worksheetTitle');
@@ -530,7 +590,7 @@ export default class GoogleSheet {
     // remembered title has since been renamed away.
     let sheet: sheets_v4.Schema$Sheet | undefined;
     if (!rangeTitle || rangeTitle === targetTitle) {
-      sheet = await this.getWorksheet(targetTitle, spreadsheetId);
+      sheet = await this.getWorksheet(targetTitle, spreadsheetId, snapshot);
       await this.ensureGridSize(sheet, rows, cols, spreadsheetId);
     }
     // The write goes by sheet id, so resolve the worksheet the A1 range names. For an unquoted
@@ -539,7 +599,7 @@ export default class GoogleSheet {
     // (for example "A1") targets the first worksheet, as values.update did.
     let writeTitle = rangeTitle || targetTitle;
     if (options.range && !rangeTitle) {
-      const { sheets: current = [] } = namedSpreadsheet ?? await this.getSpreadsheet(spreadsheetId);
+      const { sheets: current = [] } = await loadSpreadsheet();
       // Sheets resolves an unqualified A1 range against the first visible worksheet by tab index.
       sheet = [...current]
         .sort((a, b) => (a.properties?.index ?? 0) - (b.properties?.index ?? 0))
@@ -547,7 +607,7 @@ export default class GoogleSheet {
       writeTitle = sheet?.properties?.title || writeTitle;
     } else if (!sheet) {
       const remembered = this.worksheetTitle;
-      sheet = await this.getWorksheet(rangeTitle || targetTitle, spreadsheetId);
+      sheet = await this.getWorksheet(rangeTitle || targetTitle, spreadsheetId, snapshot);
       // Looking up the range's sheet must not adopt it as the remembered default.
       this.worksheetTitle = remembered;
     }
@@ -566,7 +626,7 @@ export default class GoogleSheet {
           },
         ],
       },
-    }, BATCH_UPDATE_RETRY);
+    }, VALUE_WRITE_RETRY);
   }
 
   /**

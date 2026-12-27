@@ -313,6 +313,31 @@ describe('grid growth (#611)', () => {
     expect(fake.cell(id, 'Main', 'A2')).to.equal('');
   });
 
+  it('rejects an empty A1 reference instead of writing to A1', async () => {
+    const error = await rejection(() => gsheet.updateData([['x']], { worksheetTitle: FULL, range: '!' }));
+    expect(error).to.be.an.instanceOf(Error);
+    expect(error.message).to.equal('Invalid range "!"');
+    expect(fake.cell(SPREADSHEET_ID, FULL, 'A1')).to.equal('A1');
+  });
+
+  it('uses one metadata read for a sheet-less range write', async () => {
+    const id = 'sheetless-metadata-spreadsheet';
+    fake.addSpreadsheet(id, 'Sheetless test', [
+      { title: 'Hidden', hidden: true },
+      { title: 'Visible' },
+    ]);
+    const sheet = new GoogleSheet(id, 'Visible');
+    await sheet.authorize(fake.credentials);
+    fake.requests.length = 0;
+    await sheet.updateData([['landed']], { worksheetTitle: 'Visible', range: 'A1:B2' });
+    expect(fake.cell(id, 'Visible', 'A1')).to.equal('landed');
+    expect(fake.cell(id, 'Hidden', 'A1')).to.equal('');
+    const metadataReads = fake.requests.filter(
+      (request) => request.method === 'GET' && /\/v4\/spreadsheets\/[^/]+$/.test(request.url)
+    );
+    expect(metadataReads).to.have.length(1);
+  });
+
   it('returns from an empty write with a known title before reading spreadsheet metadata', async () => {
     fake.requests.length = 0;
     const said = await stderrOf(() => gsheet.updateData([], { worksheetTitle: FULL, range: 'A1' }));
