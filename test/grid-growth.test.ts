@@ -5,7 +5,7 @@ import { FakeSheets } from './fake-sheets';
 /**
  * #611: appending to a worksheet whose grid is full used to fail with
  * "Range (xxx!A1017) exceeds grid limits. Max rows: 1016", because the target row was
- * derived from getData and then written with values.update, which never grows the sheet.
+ * derived from getData and then written with values.batchUpdateByDataFilter, which never grows the sheet.
  */
 
 const SPREADSHEET_ID = 'fake-spreadsheet-id';
@@ -167,7 +167,7 @@ describe('grid growth (#611)', () => {
   it('grows the grid in a single batchUpdate', async () => {
     fake.requests.length = 0;
     await gsheet.appendData(FOUR_BY_THREE, { worksheetTitle: FULL, minCol: 1 });
-    const batches = fake.requests.filter((request) => request.url.includes(':batchUpdate'));
+    const batches = fake.requests.filter((request) => request.url.endsWith(':batchUpdate'));
     expect(batches.length).to.equal(1);
     expect(batches[0].body.requests.map((request: any) => request.appendDimension.dimension)).to.eql(['ROWS', 'COLUMNS']);
   });
@@ -175,7 +175,7 @@ describe('grid growth (#611)', () => {
   it('does not touch the grid when the data already fits', async () => {
     fake.requests.length = 0;
     await gsheet.updateData([['a', 'b']], { worksheetTitle: FULL, minCol: 1, minRow: 1 });
-    expect(fake.requests.filter((request) => request.url.includes(':batchUpdate'))).to.eql([]);
+    expect(fake.requests.filter((request) => request.url.endsWith(':batchUpdate'))).to.eql([]);
   });
 
   it('rejects data that does not fit a bounded range', async () => {

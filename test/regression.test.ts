@@ -495,8 +495,31 @@ describe('google-sheet regression', () => {
 
     it('honors valueInputOption', async () => {
       await gsheet.updateData([['=1+1']], { worksheetTitle: TITLE, minCol: 1, minRow: 1, valueInputOption: GoogleSheetCli.ValueInputOption.USER_ENTERED });
-      const update = fake.requests.filter((request) => request.method === 'PUT').pop();
-      expect(update?.url).to.contain('valueInputOption=USER_ENTERED');
+      const update = fake.requests.filter((request) => request.url.includes('/values:batchUpdateByDataFilter')).pop();
+      expect(update?.body.valueInputOption).to.equal('USER_ENTERED');
+    });
+
+    it('writes to the looked-up tab when its title is given to another tab before the write', async () => {
+      await gsheet.addWorksheet('Other');
+      const original = gsheet.getWorksheet.bind(gsheet);
+      let swapped = false;
+      gsheet.getWorksheet = async (title: string, spreadsheetId?: string) => {
+        const sheet = await original(title, spreadsheetId);
+        if (!swapped) {
+          swapped = true;
+          // after the lookup, the target tab is renamed and its old title is taken by Other
+          fake.worksheet(SPREADSHEET_ID, TITLE).title = 'Moved';
+          fake.worksheet(SPREADSHEET_ID, 'Other').title = TITLE;
+        }
+        return sheet;
+      };
+
+      await gsheet.updateData([['landed']], { worksheetTitle: TITLE, minCol: 1, minRow: 1 });
+
+      expect(fake.cell(SPREADSHEET_ID, 'Moved', 'A1')).to.equal('landed');
+      expect(fake.cell(SPREADSHEET_ID, TITLE, 'A1')).to.equal('');
+      const update = fake.requests.filter((request) => request.url.includes('/values:batchUpdateByDataFilter')).pop();
+      expect(update?.body.data[0].dataFilter.gridRange.sheetId).to.equal(fake.worksheet(SPREADSHEET_ID, 'Moved').sheetId);
     });
 
     it('leaves null cells alone', async () => {

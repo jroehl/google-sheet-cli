@@ -186,6 +186,30 @@ export const getRange = (options: GoogleSheetCli.QueryOptions = {}): string => {
  * @param {GoogleSheetCli.QueryOptions} [options={}]
  * @returns {{ rows: number; cols: number }}
  */
+/**
+ * Turn the range rules into a GridRange addressed by sheet id. The grid range covers the
+ * supplied data and any explicit bounds, using the same start and end rules as `getRange`
+ * and `requiredGrid`.
+ *
+ * @param {GoogleSheetCli.RawData} data
+ * @param {GoogleSheetCli.QueryOptions} options
+ * @param {number} sheetId
+ * @returns {{ sheetId: number; startRowIndex: number; endRowIndex: number; startColumnIndex: number; endColumnIndex: number }}
+ */
+export const gridRangeFor = (data: GoogleSheetCli.RawData, options: GoogleSheetCli.QueryOptions, sheetId: number): { sheetId: number; startRowIndex: number; endRowIndex: number; startColumnIndex: number; endColumnIndex: number } => {
+  const parsed = options.range ? parseRange(options.range) : {};
+  const startRow = parsed.minRow || options.minRow || 1;
+  const startCol = parsed.minCol || options.minCol || 1;
+  const { rows, cols } = requiredGrid(data, options);
+  return {
+    sheetId,
+    startRowIndex: startRow - 1,
+    endRowIndex: rows,
+    startColumnIndex: startCol - 1,
+    endColumnIndex: cols,
+  };
+};
+
 export const requiredGrid = (data: GoogleSheetCli.RawData, options: GoogleSheetCli.QueryOptions = {}): { rows: number; cols: number } => {
   if (!Array.isArray(data) || !data.length || !data.every(Array.isArray)) {
     throw new Error('data has to be a non-empty array of rows');

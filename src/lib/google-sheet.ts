@@ -2,7 +2,7 @@ import { randomInt } from 'node:crypto';
 import { auth, sheets, sheets_v4 } from '@googleapis/sheets';
 import { CredentialsInput, normalizeCredentials } from './credentials';
 import { log } from './log';
-import { colToA, getLongestArray, getRange, parseRange, rangeWorksheet, requiredGrid } from './utils';
+import { colToA, getLongestArray, getRange, gridRangeFor, parseRange, rangeWorksheet, requiredGrid } from './utils';
 
 export namespace GoogleSheetCli {
   export interface Credentials {
@@ -460,18 +460,32 @@ export default class GoogleSheet {
     // getRange sends the write to the range's, so growing here would add rows to a sheet nobody
     // asked about - and fetching it would fail a write that 2.2.0 completed, whenever the
     // remembered title has since been renamed away.
+    let sheet: sheets_v4.Schema$Sheet | undefined;
     if (!rangeTitle || rangeTitle === targetTitle) {
-      const sheet = await this.getWorksheet(targetTitle, spreadsheetId);
+      sheet = await this.getWorksheet(targetTitle, spreadsheetId);
       await this.ensureGridSize(sheet, rows, cols, spreadsheetId);
     }
+    // The write goes by sheet id, so resolve the worksheet the A1 range names. For an unquoted
+    // range that differs from the remembered title, that is the range's worksheet; the lookup
+    // above only sized the remembered one (and was skipped for this reason).
+    const writeTitle = rangeTitle || targetTitle;
+    if (!sheet) {
+      sheet = await this.getWorksheet(writeTitle, spreadsheetId);
+    }
 
-    const range = getRange(options);
-    await this.sheets.spreadsheets.values.update({
+    const sheetId = sheet.properties?.sheetId;
+    if (sheetId === undefined || sheetId === null) throw new Error(`Worksheet "${writeTitle}" has no sheet id`);
+    const gridRange = gridRangeFor(data, options, sheetId);
+    await this.sheets.spreadsheets.values.batchUpdateByDataFilter({
       spreadsheetId: spreadsheetId || this.spreadsheetId,
-      valueInputOption: options.valueInputOption || GoogleSheetCli.ValueInputOption.RAW,
-      range,
       requestBody: {
-        values: data,
+        valueInputOption: options.valueInputOption || GoogleSheetCli.ValueInputOption.RAW,
+        data: [
+          {
+            dataFilter: { gridRange },
+            values: data,
+          },
+        ],
       },
     });
   }
@@ -512,9 +526,9 @@ export default class GoogleSheet {
         await new Promise((resolve) => setTimeout(resolve, delay));
         const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
         const found = current.find((it) => it.properties?.sheetId === sheetId);
-        // The write that follows goes by title, so a sheet renamed during the wait would send it to
-        // whichever tab carries that title now.
-        if (!found || found.properties?.title !== sheet.properties?.title) throw error;
+        // The write that follows goes by sheet id, so a rename during the wait is safe; only a
+        // sheet that has gone away still fails.
+        if (!found) throw error;
         grid = found.properties?.gridProperties;
       }
     }

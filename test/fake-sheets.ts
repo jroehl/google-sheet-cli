@@ -555,6 +555,9 @@ export class FakeSheets {
     const batch = path.match(/^\/v4\/spreadsheets\/([^/]+):batchUpdate$/);
     if (method === 'POST' && batch) return this.batchUpdate(batch[1], body);
 
+    const valuesBatch = path.match(/^\/v4\/spreadsheets\/([^/]+)\/values:batchUpdateByDataFilter$/);
+    if (method === 'POST' && valuesBatch) return this.valuesBatchUpdateByDataFilter(valuesBatch[1], body);
+
     const values = path.match(/^\/v4\/spreadsheets\/([^/]+)\/values\/(.+?)(:append)?$/);
     if (values) {
       const [, spreadsheetId, range, append] = values;
@@ -744,6 +747,66 @@ export class FakeSheets {
         updatedCells,
       },
     };
+  }
+
+  /**
+   * `spreadsheets.values.batchUpdateByDataFilter`, addressed by sheet id through `gridRange`.
+   * Writes are strict: the grid never grows on its own.
+   */
+  private valuesBatchUpdateByDataFilter(spreadsheetId: string, body: any): FakeResponse {
+    const spreadsheet = this.spreadsheets.get(spreadsheetId);
+    if (!spreadsheet) return this.notFound();
+
+    const valueInputOption = body?.valueInputOption ?? 'RAW';
+    if (valueInputOption !== 'RAW' && valueInputOption !== 'USER_ENTERED') {
+      return this.badRequest(`Invalid valueInputOption: ${valueInputOption}`);
+    }
+
+    const responses: any[] = [];
+    for (const item of body?.data ?? []) {
+      const gridRange = item?.dataFilter?.gridRange;
+      if (!gridRange) return this.badRequest('Missing dataFilter.gridRange');
+      const sheet = spreadsheet.sheets.find((s) => s.sheetId === gridRange.sheetId);
+      if (!sheet) return this.badRequest(`No grid with id: ${gridRange.sheetId}`);
+
+      const startRow = (gridRange.startRowIndex ?? 0) + 1;
+      const startCol = (gridRange.startColumnIndex ?? 0) + 1;
+      const endRow = gridRange.endRowIndex ?? sheet.rowCount;
+      const endCol = gridRange.endColumnIndex ?? sheet.columnCount;
+      if (endRow > sheet.rowCount || endCol > sheet.columnCount) {
+        return this.badRequest(`Range (${sheet.title}!${formatRange(sheet.title, startRow, startCol, endRow, endCol).split('!')[1]}) exceeds grid limits. Max rows: ${sheet.rowCount}, max columns: ${sheet.columnCount}`);
+      }
+
+      const values: any[][] = item?.values ?? [];
+      const width = values.reduce((max, row) => Math.max(max, row.length), 0);
+      if (startRow + values.length - 1 > endRow || startCol + width - 1 > endCol) {
+        return this.badRequest('Requested writing within range is smaller than the data');
+      }
+
+      let updatedRows = 0;
+      let updatedColumns = 0;
+      let updatedCells = 0;
+      values.forEach((row, r) => {
+        if (row.length) updatedRows++;
+        updatedColumns = Math.max(updatedColumns, row.length);
+        row.forEach((value, c) => {
+          if (value === null || value === undefined) return;
+          sheet.cells.set(`${startRow + r}:${startCol + c}`, String(value));
+          updatedCells++;
+        });
+      });
+
+      const updatedEndRow = startRow + Math.max(values.length, 1) - 1;
+      const updatedEndCol = startCol + Math.max(updatedColumns, 1) - 1;
+      responses.push({
+        updatedRange: formatRange(sheet.title, startRow, startCol, updatedEndRow, updatedEndCol),
+        updatedRows,
+        updatedColumns,
+        updatedCells,
+      });
+    }
+
+    return { status: 200, body: { spreadsheetId, responses } };
   }
 
   /**
