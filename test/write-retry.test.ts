@@ -76,6 +76,17 @@ describe('write retries (#467)', () => {
     await gsheet.authorize(fake.credentials);
   });
 
+  it('replays a values write when batchUpdateByDataFilter gets a 503', async () => {
+    fake.failRequests(1, { path: /\/values:batchUpdateByDataFilter$/, status: 503 });
+
+    const { error, delays } = await run(() => gsheet.updateData([['kept']], { worksheetTitle: SHEET, minRow: 1, minCol: 1 }));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(fake.cell(SPREADSHEET_ID, SHEET, 'A1')).to.equal('kept');
+    expect(attempts()).to.deep.equal(['GET call', 'POST values', 'POST values']);
+    expect(delays).to.deep.equal([1000]);
+  });
+
   it('adds a worksheet when the first batchUpdate gets a 503, the failure from the release run', async () => {
     fake.failRequests(1, { path: BATCH_UPDATE, status: 503 });
 

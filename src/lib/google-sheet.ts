@@ -467,13 +467,21 @@ export default class GoogleSheet {
     }
     // The write goes by sheet id, so resolve the worksheet the A1 range names. For an unquoted
     // range that differs from the remembered title, that is the range's worksheet; the lookup
-    // above only sized the remembered one (and was skipped for this reason).
-    const writeTitle = rangeTitle || targetTitle;
-    if (!sheet) {
-      sheet = await this.getWorksheet(writeTitle, spreadsheetId);
+    // above only sized the remembered one (and was skipped for this reason). A sheet-less range
+    // (for example "A1") targets the first worksheet, as values.update did.
+    let writeTitle = rangeTitle || targetTitle;
+    if (options.range && !rangeTitle) {
+      const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
+      sheet = current[0];
+      writeTitle = sheet?.properties?.title || writeTitle;
+    } else if (!sheet) {
+      const remembered = this.worksheetTitle;
+      sheet = await this.getWorksheet(rangeTitle || targetTitle, spreadsheetId);
+      // Looking up the range's sheet must not adopt it as the remembered default.
+      this.worksheetTitle = remembered;
     }
 
-    const sheetId = sheet.properties?.sheetId;
+    const sheetId = sheet?.properties?.sheetId;
     if (sheetId === undefined || sheetId === null) throw new Error(`Worksheet "${writeTitle}" has no sheet id`);
     const gridRange = gridRangeFor(data, options, sheetId);
     await this.sheets.spreadsheets.values.batchUpdateByDataFilter({
@@ -487,7 +495,7 @@ export default class GoogleSheet {
           },
         ],
       },
-    });
+    }, BATCH_UPDATE_RETRY);
   }
 
   /**

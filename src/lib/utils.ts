@@ -198,15 +198,30 @@ export const getRange = (options: GoogleSheetCli.QueryOptions = {}): string => {
  */
 export const gridRangeFor = (data: GoogleSheetCli.RawData, options: GoogleSheetCli.QueryOptions, sheetId: number): { sheetId: number; startRowIndex: number; endRowIndex: number; startColumnIndex: number; endColumnIndex: number } => {
   const parsed = options.range ? parseRange(options.range) : {};
-  const startRow = parsed.minRow || options.minRow || 1;
-  const startCol = parsed.minCol || options.minCol || 1;
-  const { rows, cols } = requiredGrid(data, options);
+  // An explicit range ignores options.minRow/minCol, as getRange does. Its
+  // omitted start dimension defaults to 1 rather than borrowing those options.
+  const startRow = options.range ? (parsed.minRow || 1) : (options.minRow || 1);
+  const startCol = options.range ? (parsed.minCol || 1) : (options.minCol || 1);
+  const { length: dataCols } = getLongestArray(data);
+
+  let endRow: number;
+  let endCol: number;
+  if (options.range) {
+    const bounded = splitRange(options.range).a1Notation.includes(':');
+    endRow = (bounded && parsed.maxRow) || startRow + data.length - 1;
+    endCol = (bounded && parsed.maxCol) || startCol + dataCols - 1;
+  } else {
+    // maxRow/maxCol are permitted write bounds, not just grid capacity: keep
+    // them as the filter endpoint so oversized data is still refused.
+    endRow = options.maxRow || startRow + data.length - 1;
+    endCol = options.maxCol || startCol + dataCols - 1;
+  }
   return {
     sheetId,
     startRowIndex: startRow - 1,
-    endRowIndex: rows,
+    endRowIndex: endRow,
     startColumnIndex: startCol - 1,
-    endColumnIndex: cols,
+    endColumnIndex: endCol,
   };
 };
 
