@@ -228,4 +228,42 @@ describe('grid growth (#611)', () => {
     expect(fake.cell(SPREADSHEET_ID, FULL, 'D5')).to.equal('e');
     expect(fake.cell(SPREADSHEET_ID, FULL, 'C6')).to.equal('');
   });
+
+  it('rejects a row-zero A1 range instead of writing to row one', async () => {
+    const error = await rejection(() => gsheet.updateData([['x']], { worksheetTitle: FULL, range: `'${FULL}'!A0` }));
+    expect(error).to.be.an.instanceOf(Error);
+    expect(error.message).to.equal(`Invalid range "'${FULL}'!A0"`);
+    expect(fake.cell(SPREADSHEET_ID, FULL, 'A1')).to.equal('A1');
+  });
+
+  it('writes a sheet-less range to the first visible worksheet by tab index', async () => {
+    const id = 'visible-sheet-spreadsheet';
+    fake.addSpreadsheet(id, 'Visible test', [
+      { title: 'Hidden', hidden: true },
+      { title: 'Visible' },
+    ]);
+    const visibleSheet = new GoogleSheet(id, 'Visible');
+    await visibleSheet.authorize(fake.credentials);
+    await visibleSheet.updateData([['landed']], { worksheetTitle: 'Visible', range: 'A1' });
+    expect(fake.cell(id, 'Visible', 'A1')).to.equal('landed');
+    expect(fake.cell(id, 'Hidden', 'A1')).to.equal('');
+  });
+
+  it('resolves a bare named range before parsing it as A1 coordinates', async () => {
+    const id = 'named-range-spreadsheet';
+    const spreadsheet = fake.addSpreadsheet(id, 'Named range test', [{ title: 'Main' }, { title: 'Tab' }]);
+    const tab = spreadsheet.sheets.find((sheet) => sheet.title === 'Tab')!;
+    spreadsheet.namedRanges = [
+      {
+        namedRangeId: 'named-range-1',
+        name: 'ZZ',
+        range: { sheetId: tab.sheetId, startRowIndex: 4, endRowIndex: 5, startColumnIndex: 3, endColumnIndex: 4 },
+      },
+    ];
+    const namedSheet = new GoogleSheet(id, 'Main');
+    await namedSheet.authorize(fake.credentials);
+    await namedSheet.updateData([['named']], { worksheetTitle: 'Main', range: 'ZZ' });
+    expect(fake.cell(id, 'Tab', 'D5')).to.equal('named');
+    expect(fake.cell(id, 'Main', 'ZZ1')).to.equal('');
+  });
 });

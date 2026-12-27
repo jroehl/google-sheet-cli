@@ -72,10 +72,15 @@ export const aToCol = (label: string): number => {
 const parseA1Notation = (a1Notation: string): { col?: number; row?: number } => {
   const match = a1Notation.match(A1_CELL);
   if (!match || (!match[1] && !match[2])) throw new Error(`Unparseable cell reference "${a1Notation}"`);
-  return {
+  const parsed = {
     col: match[1] ? aToCol(match[1]) : undefined,
     row: match[2] ? parseInt(match[2], 10) : undefined,
   };
+  // Row zero is not a cell coordinate: reject it instead of treating the falsy zero as omitted.
+  if (parsed.row !== undefined && parsed.row < 1) {
+    throw new Error(`Unparseable cell reference "${a1Notation}"`);
+  }
+  return parsed;
 };
 
 /**

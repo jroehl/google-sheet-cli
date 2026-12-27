@@ -32,6 +32,7 @@ export interface FakeWorksheet {
   index: number;
   rowCount: number;
   columnCount: number;
+  hidden?: boolean;
   /** cell values keyed by `${row}:${col}`, both 1 based */
   cells: Map<string, string>;
 }
@@ -40,6 +41,11 @@ export interface FakeSpreadsheet {
   spreadsheetId: string;
   title: string;
   sheets: FakeWorksheet[];
+  namedRanges?: {
+    namedRangeId: string;
+    name: string;
+    range: { sheetId: number; startRowIndex: number; endRowIndex: number; startColumnIndex: number; endColumnIndex: number };
+  }[];
 }
 
 export interface RecordedRequest {
@@ -369,7 +375,7 @@ export class FakeSheets {
    * @returns {FakeSpreadsheet}
    * @memberof FakeSheets
    */
-  addSpreadsheet(spreadsheetId: string, title: string, sheets: { title: string; rowCount?: number; columnCount?: number }[] = []): FakeSpreadsheet {
+  addSpreadsheet(spreadsheetId: string, title: string, sheets: { title: string; rowCount?: number; columnCount?: number; hidden?: boolean }[] = []): FakeSpreadsheet {
     const spreadsheet: FakeSpreadsheet = { spreadsheetId, title, sheets: [] };
     sheets.forEach((sheet) => {
       spreadsheet.sheets.push({
@@ -378,6 +384,7 @@ export class FakeSheets {
         index: spreadsheet.sheets.length,
         rowCount: sheet.rowCount ?? 1000,
         columnCount: sheet.columnCount ?? 26,
+        hidden: sheet.hidden,
         cells: new Map(),
       });
     });
@@ -924,6 +931,7 @@ export class FakeSheets {
       sheetId: sheet.sheetId,
       title: sheet.title,
       index: sheet.index,
+      ...(sheet.hidden ? { hidden: true } : {}),
       sheetType: 'GRID',
       gridProperties: { rowCount: sheet.rowCount, columnCount: sheet.columnCount },
     };
@@ -934,6 +942,7 @@ export class FakeSheets {
       spreadsheetId: spreadsheet.spreadsheetId,
       properties: { title: spreadsheet.title, locale: 'en_US', timeZone: 'Etc/GMT' },
       sheets: spreadsheet.sheets.map((sheet) => ({ properties: this.renderSheetProperties(sheet) })),
+      ...(spreadsheet.namedRanges ? { namedRanges: spreadsheet.namedRanges } : {}),
       spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${spreadsheet.spreadsheetId}/edit`,
     };
   }

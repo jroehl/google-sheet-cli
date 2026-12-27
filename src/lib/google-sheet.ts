@@ -443,7 +443,20 @@ export default class GoogleSheet {
     // The range's worksheet is where the write lands whenever it won, so it is also the one to
     // resolve and to grow. Growing the other one would add rows to a sheet nobody wrote to.
     const targetTitle = (quoted || contradicted ? rangeTitle : undefined) || options.worksheetTitle;
-    if (!targetTitle) throw new Error('Specify worksheetTitle');
+
+    // A bare range name may be a named range rather than A1 coordinates. Resolve it from the
+    // spreadsheet before parseRange turns an uppercase name such as `ZZ` into column 702.
+    const bareRange =
+      options.range && !options.range.includes('!') && !options.range.includes(':') && !/^['"]/.test(options.range)
+        ? options.range
+        : undefined;
+    let namedSpreadsheet: sheets_v4.Schema$Spreadsheet | undefined;
+    let namedRange: sheets_v4.Schema$GridRange | undefined;
+    if (bareRange) {
+      namedSpreadsheet = await this.getSpreadsheet(spreadsheetId);
+      namedRange = (namedSpreadsheet.namedRanges ?? []).find((item) => item.name === bareRange)?.range ?? undefined;
+    }
+    if (!targetTitle && !namedRange) throw new Error('Specify worksheetTitle');
     if (!Array.isArray(data) || !data.every(Array.isArray)) {
       throw new Error('Check "data" property - has to be supplied as nested array ([["1", "2"], ["3", "4"]])');
     }
@@ -454,6 +467,35 @@ export default class GoogleSheet {
       return;
     }
 
+    if (namedRange) {
+      const sheetId = namedRange.sheetId;
+      if (sheetId === undefined || sheetId === null) throw new Error(`Named range "${bareRange}" has no sheet id`);
+      const sheet = (namedSpreadsheet?.sheets ?? []).find((item) => item.properties?.sheetId === sheetId);
+      if (!sheet) throw new Error(`Worksheet for named range "${bareRange}" not found`);
+      const startRowIndex = namedRange.startRowIndex ?? 0;
+      const startColumnIndex = namedRange.startColumnIndex ?? 0;
+      const { length: dataCols } = getLongestArray(data);
+      const endRowIndex = Math.max(namedRange.endRowIndex ?? 0, startRowIndex + data.length);
+      const endColumnIndex = Math.max(namedRange.endColumnIndex ?? 0, startColumnIndex + dataCols);
+      await this.ensureGridSize(sheet, endRowIndex, endColumnIndex, spreadsheetId);
+      await this.sheets.spreadsheets.values.batchUpdateByDataFilter({
+        spreadsheetId: spreadsheetId || this.spreadsheetId,
+        requestBody: {
+          valueInputOption: options.valueInputOption || GoogleSheetCli.ValueInputOption.RAW,
+          data: [
+            {
+              dataFilter: {
+                gridRange: { sheetId, startRowIndex, endRowIndex, startColumnIndex, endColumnIndex },
+              },
+              values: data,
+            },
+          ],
+        },
+      }, BATCH_UPDATE_RETRY);
+      return;
+    }
+
+    if (!targetTitle) throw new Error('Specify worksheetTitle');
     const { rows, cols } = requiredGrid(data, options);
     // Only size a grid the write is going to land in, and only read the one being sized. With an
     // unquoted range and no explicit title the call resolves to the remembered worksheet while
@@ -471,8 +513,11 @@ export default class GoogleSheet {
     // (for example "A1") targets the first worksheet, as values.update did.
     let writeTitle = rangeTitle || targetTitle;
     if (options.range && !rangeTitle) {
-      const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
-      sheet = current[0];
+      const { sheets: current = [] } = namedSpreadsheet ?? await this.getSpreadsheet(spreadsheetId);
+      // Sheets resolves an unqualified A1 range against the first visible worksheet by tab index.
+      sheet = [...current]
+        .sort((a, b) => (a.properties?.index ?? 0) - (b.properties?.index ?? 0))
+        .find((item) => !item.properties?.hidden) ?? current[0];
       writeTitle = sheet?.properties?.title || writeTitle;
     } else if (!sheet) {
       const remembered = this.worksheetTitle;
