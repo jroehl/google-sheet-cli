@@ -454,6 +454,13 @@ describe('google-sheet regression', () => {
       expect(fake.cell(SPREADSHEET_ID, 'Second', 'A1')).to.equal('agreed');
     });
 
+    it('writes when the unquoted range title and worksheetTitle differ only in case', async () => {
+      await gsheet.addWorksheet('Second');
+      await gsheet.updateData([['cased']], { worksheetTitle: 'second', range: 'Second!A1' });
+      expect(fake.cell(SPREADSHEET_ID, 'Second', 'A1')).to.equal('cased');
+      expect(fake.cell(SPREADSHEET_ID, TITLE, 'A1')).to.equal('');
+    });
+
     it('2.2.x: an unquoted range worksheet that contradicts the explicit title is written to, with a warning', async () => {
       // 2.2.x wrote to Second here while validating Sheet1. The silence was the bug; the write
       // was not, and a fix release may not turn a working call into a failure. So the write

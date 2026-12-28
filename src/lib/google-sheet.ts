@@ -599,7 +599,13 @@ export default class GoogleSheet {
     // remembered title has since been renamed away.
     let sheet: sheets_v4.Schema$Sheet | undefined;
     if (!rangeTitle || sameTitle(rangeTitle, targetTitle)) {
-      sheet = await this.getWorksheet(targetTitle, spreadsheetId, snapshot);
+      // A range and worksheetTitle that agree only in case can spell the existing tab either
+      // way; resolve the range's title case-insensitively instead of requiring exact casing.
+      if (rangeTitle && rangeTitle !== targetTitle) {
+        sheet = this.worksheetFrom(await loadSpreadsheet(), rangeTitle, true);
+      } else {
+        sheet = await this.getWorksheet(targetTitle, spreadsheetId, snapshot);
+      }
       await this.ensureGridSize(sheet, rows, cols, spreadsheetId);
     }
     // The write goes by sheet id, so resolve the worksheet the A1 range names. For an unquoted
