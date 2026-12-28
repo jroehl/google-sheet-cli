@@ -504,22 +504,23 @@ export default class GoogleSheet {
       return;
     }
 
+    // A bare range name may be a named range or a worksheet title rather than A1 coordinates.
+    // Resolve it from the spreadsheet before parseRange turns an uppercase name such as `ZZ`
+    // into column 702, or rejects a lowercase title such as `foo`.
+    const bareRange =
+      options.range && !options.range.includes('!') && !options.range.includes(':') && !/^['"]/.test(options.range)
+        ? options.range
+        : undefined;
+
     // An explicit range that names neither a worksheet nor any cell, row or column (for
     // example `!`) is not an omitted range: reject it before the grid resolver defaults to A1.
-    if (options.range && !rangeTitle) {
+    if (options.range && !rangeTitle && !bareRange) {
       const parsedRange = parseRange(options.range);
       const hasCoordinates = [parsedRange.minCol, parsedRange.maxCol, parsedRange.minRow, parsedRange.maxRow].some(
         (value) => value !== undefined
       );
       if (!parsedRange.worksheetTitle && !hasCoordinates) throw new Error(`Invalid range "${options.range}"`);
     }
-
-    // A bare range name may be a named range rather than A1 coordinates. Resolve it from the
-    // spreadsheet before parseRange turns an uppercase name such as `ZZ` into column 702.
-    const bareRange =
-      options.range && !options.range.includes('!') && !options.range.includes(':') && !/^['"]/.test(options.range)
-        ? options.range
-        : undefined;
     // One metadata snapshot serves the named-range lookup, the sheet lookup and, for a
     // sheet-less range, the choice of destination worksheet.
     const snapshot: { spreadsheet?: sheets_v4.Schema$Spreadsheet } = {};
@@ -528,12 +529,18 @@ export default class GoogleSheet {
       return snapshot.spreadsheet;
     };
     let namedRange: sheets_v4.Schema$GridRange | undefined;
+    let bareWorksheet: sheets_v4.Schema$Sheet | undefined;
     if (bareRange) {
       const spreadsheet = await loadSpreadsheet();
       const wanted = bareRange.toLowerCase();
       namedRange = (spreadsheet.namedRanges ?? []).find((item) => item.name?.toLowerCase() === wanted)?.range ?? undefined;
+      if (!namedRange) {
+        // A bare name that is not a named range may still be a worksheet title. Sheets reads
+        // it as the whole sheet, never as A1 coordinates: `FOO` is sheet FOO, not column 4461.
+        bareWorksheet = (spreadsheet.sheets ?? []).find((item) => (item.properties?.title ?? '').toLowerCase() === wanted);
+      }
     }
-    if (!targetTitle && !namedRange) throw new Error('Specify worksheetTitle');
+    if (!targetTitle && !namedRange && !bareWorksheet) throw new Error('Specify worksheetTitle');
     if (!Array.isArray(data) || !data.every(Array.isArray)) {
       throw new Error('Check "data" property - has to be supplied as nested array ([["1", "2"], ["3", "4"]])');
     }
@@ -581,6 +588,40 @@ export default class GoogleSheet {
                   endRowIndex: writeEndRow,
                   startColumnIndex,
                   endColumnIndex: writeEndCol,
+                },
+              },
+              values: data,
+            },
+          ],
+        },
+      }, VALUE_WRITE_RETRY);
+      return;
+    }
+    if (bareWorksheet) {
+      const sheetId = bareWorksheet.properties?.sheetId;
+      if (sheetId === undefined || sheetId === null) throw new Error(`Worksheet "${bareWorksheet.properties?.title}" has no sheet id`);
+      const sheetTitle = bareWorksheet.properties?.title ?? bareRange ?? '';
+      if (namedTitle && !sameTitle(sheetTitle, namedTitle)) {
+        warn(`range "${options.range}" targets worksheet "${sheetTitle}" but worksheetTitle is "${namedTitle}"; writing to "${sheetTitle}", as 2.2.x did`);
+      }
+      const { length: dataCols } = getLongestArray(data);
+      // A whole-sheet reference starts at A1, so the data rectangle is the write filter and
+      // the grid is grown to hold it, as values.update on a sheet title did.
+      await this.ensureGridSize(bareWorksheet, data.length, dataCols, spreadsheetId);
+      if (namedTitle) this.worksheetTitle = namedTitle;
+      await this.sheets.spreadsheets.values.batchUpdateByDataFilter({
+        spreadsheetId: spreadsheetId || this.spreadsheetId,
+        requestBody: {
+          valueInputOption: options.valueInputOption || GoogleSheetCli.ValueInputOption.RAW,
+          data: [
+            {
+              dataFilter: {
+                gridRange: {
+                  sheetId,
+                  startRowIndex: 0,
+                  endRowIndex: data.length,
+                  startColumnIndex: 0,
+                  endColumnIndex: dataCols,
                 },
               },
               values: data,

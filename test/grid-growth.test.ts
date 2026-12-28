@@ -284,6 +284,63 @@ describe('grid growth (#611)', () => {
     expect(fake.cell(id, 'Main', 'ZZ1')).to.equal('');
   });
 
+  it('resolves a bare worksheet title as a whole-sheet write before A1 coordinates', async () => {
+    const id = 'bare-worksheet-title-spreadsheet';
+    fake.addSpreadsheet(id, 'Bare worksheet title', [
+      { title: 'Main', rowCount: 3, columnCount: 2 },
+      { title: 'FOO', rowCount: 1, columnCount: 1 },
+    ]);
+    const sheet = new GoogleSheet(id, 'Main');
+    await sheet.authorize(fake.credentials);
+    const said = await stderrOf(() =>
+      sheet.updateData(
+        [
+          ['x', 'y'],
+          ['z', 'w'],
+        ],
+        { worksheetTitle: 'Main', range: 'FOO' }
+      )
+    );
+    expect(said).to.contain('range "FOO" targets worksheet "FOO" but worksheetTitle is "Main"; writing to "FOO", as 2.2.x did');
+    expect(fake.cell(id, 'FOO', 'A1')).to.equal('x');
+    expect(fake.cell(id, 'FOO', 'B2')).to.equal('w');
+    expect(fake.worksheet(id, 'FOO').rowCount).to.be.at.least(2);
+    expect(fake.worksheet(id, 'FOO').columnCount).to.be.at.least(2);
+    // Main was neither written to nor grown for column FOO (4461).
+    expect(fake.cell(id, 'Main', 'A1')).to.equal('');
+    expect(fake.worksheet(id, 'Main').columnCount).to.equal(2);
+  });
+
+  it('matches a bare worksheet title case-insensitively and keeps named ranges first', async () => {
+    const id = 'bare-worksheet-case-spreadsheet';
+    const spreadsheet = fake.addSpreadsheet(id, 'Bare worksheet case', [
+      { title: 'Main', rowCount: 3, columnCount: 2 },
+      { title: 'FOO', rowCount: 3, columnCount: 2 },
+      { title: 'Bar', rowCount: 3, columnCount: 2 },
+    ]);
+    const foo = spreadsheet.sheets.find((item) => item.title === 'FOO')!;
+    const bar = spreadsheet.sheets.find((item) => item.title === 'Bar')!;
+    spreadsheet.namedRanges = [
+      {
+        namedRangeId: 'named-range-over-sheet',
+        name: 'FOO',
+        range: { sheetId: bar.sheetId, startRowIndex: 4, endRowIndex: 5, startColumnIndex: 3, endColumnIndex: 4 },
+      },
+    ];
+    const sheet = new GoogleSheet(id, 'Main');
+    await sheet.authorize(fake.credentials);
+    // The named range wins over the worksheet of the same name.
+    await sheet.updateData([['named']], { worksheetTitle: 'Main', range: 'FOO' });
+    expect(fake.cell(id, 'Bar', 'D5')).to.equal('named');
+    expect(fake.cell(id, 'FOO', 'A1')).to.equal('');
+    // Once the named range is gone, the same bare range resolves to the worksheet itself.
+    spreadsheet.namedRanges = [];
+    await sheet.updateData([['whole']], { worksheetTitle: 'Bar', range: 'foo' });
+    expect(fake.cell(id, 'FOO', 'A1')).to.equal('whole');
+    expect(fake.cell(id, 'Bar', 'A1')).to.equal('');
+    expect(foo.sheetId).to.be.a('number');
+  });
+
   it('rejects surplus A1 range segments before converting to a grid range', async () => {
     const error = await rejection(() =>
       gsheet.updateData([['x']], { worksheetTitle: FULL, range: `'${FULL}'!A1:B2:C3` })
