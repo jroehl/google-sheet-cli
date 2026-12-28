@@ -506,9 +506,16 @@ export default class GoogleSheet {
 
     // A bare range name may be a named range or a worksheet title rather than A1 coordinates.
     // Resolve it from the spreadsheet before parseRange turns an uppercase name such as `ZZ`
-    // into column 702, or rejects a lowercase title such as `foo`.
+    // into column 702, or rejects a lowercase title such as `foo`. A cell-shaped reference
+    // such as `B2` stays a cell reference on the target worksheet: quoting is required to
+    // select a worksheet whose title looks like a cell.
+    const cellShaped = options.range ? /^\$?[A-Za-z]+\$?\d+$/.test(options.range) : false;
     const bareRange =
-      options.range && !options.range.includes('!') && !options.range.includes(':') && !/^['"]/.test(options.range)
+      options.range &&
+      !cellShaped &&
+      !options.range.includes('!') &&
+      !options.range.includes(':') &&
+      !/^['\"]/.test(options.range)
         ? options.range
         : undefined;
 

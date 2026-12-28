@@ -311,6 +311,21 @@ describe('grid growth (#611)', () => {
     expect(fake.worksheet(id, 'Main').columnCount).to.equal(2);
   });
 
+  it('keeps a cell-shaped reference on the target worksheet when a tab has that name', async () => {
+    const id = 'cell-shaped-tab-spreadsheet';
+    fake.addSpreadsheet(id, 'Cell-shaped tab name', [
+      { title: 'Main', rowCount: 3, columnCount: 3 },
+      { title: 'B2', rowCount: 3, columnCount: 3 },
+    ]);
+    const sheet = new GoogleSheet(id, 'Main');
+    await sheet.authorize(fake.credentials);
+    await sheet.updateData([['x']], { worksheetTitle: 'Main', range: 'B2' });
+    expect(fake.cell(id, 'Main', 'B2')).to.equal('x');
+    expect(fake.cell(id, 'B2', 'A1')).to.equal('');
+    await sheet.updateData([['quoted']], { worksheetTitle: 'Main', range: "'B2'!A1" });
+    expect(fake.cell(id, 'B2', 'A1')).to.equal('quoted');
+  });
+
   it('matches a bare worksheet title case-insensitively and keeps named ranges first', async () => {
     const id = 'bare-worksheet-case-spreadsheet';
     const spreadsheet = fake.addSpreadsheet(id, 'Bare worksheet case', [
