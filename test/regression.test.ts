@@ -454,6 +454,13 @@ describe('google-sheet regression', () => {
       expect(fake.cell(SPREADSHEET_ID, 'Second', 'A1')).to.equal('agreed');
     });
 
+    it('writes when the unquoted range title and worksheetTitle differ only in case', async () => {
+      await gsheet.addWorksheet('Second');
+      await gsheet.updateData([['cased']], { worksheetTitle: 'second', range: 'Second!A1' });
+      expect(fake.cell(SPREADSHEET_ID, 'Second', 'A1')).to.equal('cased');
+      expect(fake.cell(SPREADSHEET_ID, TITLE, 'A1')).to.equal('');
+    });
+
     it('2.2.x: an unquoted range worksheet that contradicts the explicit title is written to, with a warning', async () => {
       // 2.2.x wrote to Second here while validating Sheet1. The silence was the bug; the write
       // was not, and a fix release may not turn a working call into a failure. So the write
@@ -493,10 +500,64 @@ describe('google-sheet regression', () => {
       expect(fake.cell(SPREADSHEET_ID, 'Second', 'A1')).to.equal('landed');
     });
 
+    it('keeps explicit maxRow and maxCol as write bounds', async () => {
+      const error = await rejection(() => gsheet.updateData([['a'], ['b']], { worksheetTitle: TITLE, minRow: 1, minCol: 1, maxRow: 1, maxCol: 1 }));
+      expect(error).to.be.an.instanceOf(Error);
+      expect(fake.cell(SPREADSHEET_ID, TITLE, 'A1')).to.equal('');
+      expect(fake.cell(SPREADSHEET_ID, TITLE, 'A2')).to.equal('');
+    });
+
+    it('does not let minRow or minCol move an explicit range', async () => {
+      await gsheet.updateData([['col']], { worksheetTitle: TITLE, range: `'${TITLE}'!B:B`, minRow: 5, minCol: 3 });
+      expect(fake.cell(SPREADSHEET_ID, TITLE, 'B1')).to.equal('col');
+      expect(fake.cell(SPREADSHEET_ID, TITLE, 'B5')).to.equal('');
+      expect(fake.cell(SPREADSHEET_ID, TITLE, 'D1')).to.equal('');
+    });
+
+    it('writes a sheet-less range to the first worksheet', async () => {
+      await gsheet.addWorksheet('Second');
+      await gsheet.updateData([['first']], { worksheetTitle: 'Second', range: 'A1' });
+      expect(fake.cell(SPREADSHEET_ID, TITLE, 'A1')).to.equal('first');
+      expect(fake.cell(SPREADSHEET_ID, 'Second', 'A1')).to.equal('');
+    });
+
+    it('keeps the remembered worksheet after writing through an unquoted range', async () => {
+      await gsheet.addWorksheet('Second');
+      await gsheet.getWorksheet(TITLE);
+      await gsheet.updateData([['landed']], { range: 'Second!A1' });
+      await gsheet.updateData([['after']], { minRow: 2, minCol: 1 });
+      expect(fake.cell(SPREADSHEET_ID, 'Second', 'A1')).to.equal('landed');
+      expect(fake.cell(SPREADSHEET_ID, TITLE, 'A2')).to.equal('after');
+      expect(fake.cell(SPREADSHEET_ID, 'Second', 'A2')).to.equal('');
+    });
+
     it('honors valueInputOption', async () => {
       await gsheet.updateData([['=1+1']], { worksheetTitle: TITLE, minCol: 1, minRow: 1, valueInputOption: GoogleSheetCli.ValueInputOption.USER_ENTERED });
-      const update = fake.requests.filter((request) => request.method === 'PUT').pop();
-      expect(update?.url).to.contain('valueInputOption=USER_ENTERED');
+      const update = fake.requests.filter((request) => request.url.includes('/values:batchUpdateByDataFilter')).pop();
+      expect(update?.body.valueInputOption).to.equal('USER_ENTERED');
+    });
+
+    it('writes to the looked-up tab when its title is given to another tab before the write', async () => {
+      await gsheet.addWorksheet('Other');
+      const original = gsheet.getWorksheet.bind(gsheet);
+      let swapped = false;
+      gsheet.getWorksheet = async (title: string, spreadsheetId?: string) => {
+        const sheet = await original(title, spreadsheetId);
+        if (!swapped) {
+          swapped = true;
+          // after the lookup, the target tab is renamed and its old title is taken by Other
+          fake.worksheet(SPREADSHEET_ID, TITLE).title = 'Moved';
+          fake.worksheet(SPREADSHEET_ID, 'Other').title = TITLE;
+        }
+        return sheet;
+      };
+
+      await gsheet.updateData([['landed']], { worksheetTitle: TITLE, minCol: 1, minRow: 1 });
+
+      expect(fake.cell(SPREADSHEET_ID, 'Moved', 'A1')).to.equal('landed');
+      expect(fake.cell(SPREADSHEET_ID, TITLE, 'A1')).to.equal('');
+      const update = fake.requests.filter((request) => request.url.includes('/values:batchUpdateByDataFilter')).pop();
+      expect(update?.body.data[0].dataFilter.gridRange.sheetId).to.equal(fake.worksheet(SPREADSHEET_ID, 'Moved').sheetId);
     });
 
     it('leaves null cells alone', async () => {

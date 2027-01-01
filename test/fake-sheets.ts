@@ -32,6 +32,7 @@ export interface FakeWorksheet {
   index: number;
   rowCount: number;
   columnCount: number;
+  hidden?: boolean;
   /** cell values keyed by `${row}:${col}`, both 1 based */
   cells: Map<string, string>;
 }
@@ -40,6 +41,11 @@ export interface FakeSpreadsheet {
   spreadsheetId: string;
   title: string;
   sheets: FakeWorksheet[];
+  namedRanges?: {
+    namedRangeId: string;
+    name: string;
+    range: { sheetId: number; startRowIndex: number; endRowIndex: number; startColumnIndex: number; endColumnIndex: number };
+  }[];
 }
 
 export interface RecordedRequest {
@@ -369,7 +375,7 @@ export class FakeSheets {
    * @returns {FakeSpreadsheet}
    * @memberof FakeSheets
    */
-  addSpreadsheet(spreadsheetId: string, title: string, sheets: { title: string; rowCount?: number; columnCount?: number }[] = []): FakeSpreadsheet {
+  addSpreadsheet(spreadsheetId: string, title: string, sheets: { title: string; rowCount?: number; columnCount?: number; hidden?: boolean }[] = []): FakeSpreadsheet {
     const spreadsheet: FakeSpreadsheet = { spreadsheetId, title, sheets: [] };
     sheets.forEach((sheet) => {
       spreadsheet.sheets.push({
@@ -378,6 +384,7 @@ export class FakeSheets {
         index: spreadsheet.sheets.length,
         rowCount: sheet.rowCount ?? 1000,
         columnCount: sheet.columnCount ?? 26,
+        hidden: sheet.hidden,
         cells: new Map(),
       });
     });
@@ -554,6 +561,9 @@ export class FakeSheets {
 
     const batch = path.match(/^\/v4\/spreadsheets\/([^/]+):batchUpdate$/);
     if (method === 'POST' && batch) return this.batchUpdate(batch[1], body);
+
+    const valuesBatch = path.match(/^\/v4\/spreadsheets\/([^/]+)\/values:batchUpdateByDataFilter$/);
+    if (method === 'POST' && valuesBatch) return this.valuesBatchUpdateByDataFilter(valuesBatch[1], body);
 
     const values = path.match(/^\/v4\/spreadsheets\/([^/]+)\/values\/(.+?)(:append)?$/);
     if (values) {
@@ -747,6 +757,66 @@ export class FakeSheets {
   }
 
   /**
+   * `spreadsheets.values.batchUpdateByDataFilter`, addressed by sheet id through `gridRange`.
+   * Writes are strict: the grid never grows on its own.
+   */
+  private valuesBatchUpdateByDataFilter(spreadsheetId: string, body: any): FakeResponse {
+    const spreadsheet = this.spreadsheets.get(spreadsheetId);
+    if (!spreadsheet) return this.notFound();
+
+    const valueInputOption = body?.valueInputOption ?? 'RAW';
+    if (valueInputOption !== 'RAW' && valueInputOption !== 'USER_ENTERED') {
+      return this.badRequest(`Invalid valueInputOption: ${valueInputOption}`);
+    }
+
+    const responses: any[] = [];
+    for (const item of body?.data ?? []) {
+      const gridRange = item?.dataFilter?.gridRange;
+      if (!gridRange) return this.badRequest('Missing dataFilter.gridRange');
+      const sheet = spreadsheet.sheets.find((s) => s.sheetId === gridRange.sheetId);
+      if (!sheet) return this.badRequest(`No grid with id: ${gridRange.sheetId}`);
+
+      const startRow = (gridRange.startRowIndex ?? 0) + 1;
+      const startCol = (gridRange.startColumnIndex ?? 0) + 1;
+      const endRow = gridRange.endRowIndex ?? sheet.rowCount;
+      const endCol = gridRange.endColumnIndex ?? sheet.columnCount;
+      if (endRow > sheet.rowCount || endCol > sheet.columnCount) {
+        return this.badRequest(`Range (${sheet.title}!${formatRange(sheet.title, startRow, startCol, endRow, endCol).split('!')[1]}) exceeds grid limits. Max rows: ${sheet.rowCount}, max columns: ${sheet.columnCount}`);
+      }
+
+      const values: any[][] = item?.values ?? [];
+      const width = values.reduce((max, row) => Math.max(max, row.length), 0);
+      if (startRow + values.length - 1 > endRow || startCol + width - 1 > endCol) {
+        return this.badRequest('Requested writing within range is smaller than the data');
+      }
+
+      let updatedRows = 0;
+      let updatedColumns = 0;
+      let updatedCells = 0;
+      values.forEach((row, r) => {
+        if (row.length) updatedRows++;
+        updatedColumns = Math.max(updatedColumns, row.length);
+        row.forEach((value, c) => {
+          if (value === null || value === undefined) return;
+          sheet.cells.set(`${startRow + r}:${startCol + c}`, String(value));
+          updatedCells++;
+        });
+      });
+
+      const updatedEndRow = startRow + Math.max(values.length, 1) - 1;
+      const updatedEndCol = startCol + Math.max(updatedColumns, 1) - 1;
+      responses.push({
+        updatedRange: formatRange(sheet.title, startRow, startCol, updatedEndRow, updatedEndCol),
+        updatedRows,
+        updatedColumns,
+        updatedCells,
+      });
+    }
+
+    return { status: 200, body: { spreadsheetId, responses } };
+  }
+
+  /**
    * `spreadsheets.values.append` with `insertDataOption: OVERWRITE`. The grid grows server side.
    */
   private valuesAppend(spreadsheetId: string, range: string, body: any, parsed: URL): FakeResponse {
@@ -861,6 +931,7 @@ export class FakeSheets {
       sheetId: sheet.sheetId,
       title: sheet.title,
       index: sheet.index,
+      ...(sheet.hidden ? { hidden: true } : {}),
       sheetType: 'GRID',
       gridProperties: { rowCount: sheet.rowCount, columnCount: sheet.columnCount },
     };
@@ -871,6 +942,7 @@ export class FakeSheets {
       spreadsheetId: spreadsheet.spreadsheetId,
       properties: { title: spreadsheet.title, locale: 'en_US', timeZone: 'Etc/GMT' },
       sheets: spreadsheet.sheets.map((sheet) => ({ properties: this.renderSheetProperties(sheet) })),
+      ...(spreadsheet.namedRanges ? { namedRanges: spreadsheet.namedRanges } : {}),
       spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${spreadsheet.spreadsheetId}/edit`,
     };
   }

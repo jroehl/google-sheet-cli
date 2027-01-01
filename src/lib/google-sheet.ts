@@ -2,7 +2,7 @@ import { randomInt } from 'node:crypto';
 import { auth, sheets, sheets_v4 } from '@googleapis/sheets';
 import { CredentialsInput, normalizeCredentials } from './credentials';
 import { log } from './log';
-import { colToA, getLongestArray, getRange, parseRange, rangeWorksheet, requiredGrid } from './utils';
+import { colToA, getLongestArray, getRange, gridRangeFor, parseRange, rangeWorksheet, requiredGrid } from './utils';
 
 export namespace GoogleSheetCli {
   export interface Credentials {
@@ -131,6 +131,31 @@ const BATCH_UPDATE_RETRY = {
 };
 
 /**
+ * Retry options for a fixed-range values write (`values.batchUpdateByDataFilter`).
+ *
+ * Replacing the same cells with the same values is idempotent, so a POST may be replayed after
+ * a connection reset or a 408 as well as a 429 or 5xx: the values.update PUT this replaced was
+ * retried on those by gaxios' defaults. POST is enabled while the status list and
+ * `noResponseRetries` keep those transport retries, and `retryBackoff` still gives a 429 the
+ * quota schedule.
+ */
+const VALUE_WRITE_RETRY = {
+  retryConfig: {
+    httpMethodsToRetry: ['POST'],
+    statusCodesToRetry: [
+      [100, 199],
+      [408, 408],
+      [429, 429],
+      [500, 599],
+    ],
+    noResponseRetries: 2,
+    // these two produce 1s, 2s, 12s, the same schedule as BATCH_UPDATE_RETRY
+    retryDelay: 1_000,
+    retryDelayMultiplier: 5,
+  },
+};
+
+/**
  * `BATCH_UPDATE_RETRY` for one call, plus whether that call was answered with a 5xx before it
  * was replayed.
  *
@@ -242,13 +267,39 @@ export default class GoogleSheet {
    *
    * @param {string} title
    * @param {string} [spreadsheetId]
+   * @param {{ spreadsheet?: sheets_v4.Schema$Spreadsheet }} [snapshot] shared metadata cache
    * @returns {Promise<sheets_v4.Schema$Sheet>}
    * @memberof GoogleSheet
    */
-  async getWorksheet(title: string, spreadsheetId?: string): Promise<sheets_v4.Schema$Sheet> {
-    const { sheets = [], properties: { title: ssTitle = '' } = {} } = await this.getSpreadsheet(spreadsheetId);
+  async getWorksheet(
+    title: string,
+    spreadsheetId?: string,
+    snapshot?: { spreadsheet?: sheets_v4.Schema$Spreadsheet }
+  ): Promise<sheets_v4.Schema$Sheet> {
+    const spreadsheet = snapshot?.spreadsheet ?? (await this.getSpreadsheet(spreadsheetId));
+    if (snapshot) snapshot.spreadsheet = spreadsheet;
+    return this.worksheetFrom(spreadsheet, title);
+  }
 
-    const sheet = sheets.find(({ properties: { title: ws } = {} }) => ws === title);
+  /**
+   * Find a worksheet in an already fetched spreadsheet and remember it as the current title.
+   *
+   * @param {sheets_v4.Schema$Spreadsheet} spreadsheet
+   * @param {string} title
+   * @returns {sheets_v4.Schema$Sheet}
+   * @memberof GoogleSheet
+   */
+  private worksheetFrom(
+    spreadsheet: sheets_v4.Schema$Spreadsheet,
+    title: string,
+    caseInsensitive = false
+  ): sheets_v4.Schema$Sheet {
+    const { sheets = [], properties: { title: ssTitle = '' } = {} } = spreadsheet;
+    const wanted = title.toLowerCase();
+
+    const sheet = sheets.find(({ properties: { title: ws } = {} }) =>
+      caseInsensitive ? (ws ?? '').toLowerCase() === wanted : ws === title
+    );
     if (!sheet) throw new Error(`Sheet "${title}" not found in "${ssTitle}"`);
 
     this.worksheetTitle = sheet?.properties?.title;
@@ -435,7 +486,8 @@ export default class GoogleSheet {
     // 3.0.0 keeps the warning rather than turning it into a refusal: a refusal would break a
     // call every 2.x release completed, and every other break in that major is a platform
     // move. See test-docs/revive-v3.md for the decision.
-    const contradicted = Boolean(rangeTitle && namedTitle && rangeTitle !== namedTitle);
+    const sameTitle = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+    const contradicted = Boolean(rangeTitle && namedTitle && !sameTitle(rangeTitle, namedTitle));
     if (contradicted) {
       warn(`range "${options.range}" targets worksheet "${rangeTitle}" but worksheetTitle is "${namedTitle}"; writing to "${rangeTitle}", as 2.2.x did`);
     }
@@ -443,37 +495,203 @@ export default class GoogleSheet {
     // The range's worksheet is where the write lands whenever it won, so it is also the one to
     // resolve and to grow. Growing the other one would add rows to a sheet nobody wrote to.
     const targetTitle = (quoted || contradicted ? rangeTitle : undefined) || options.worksheetTitle;
-    if (!targetTitle) throw new Error('Specify worksheetTitle');
+
+    // A job that writes "whatever came in today" and finds nothing succeeded on every quiet day
+    // before 2.3.0, so an empty array stays a success. It just no longer costs a request: when a
+    // worksheet title is already known there is nothing to resolve, so return before any lookup.
+    if (Array.isArray(data) && data.every(Array.isArray) && !data.length && targetTitle) {
+      warn('no rows to write, nothing was sent to the spreadsheet');
+      return;
+    }
+
+    // A bare range name may be a named range or a worksheet title rather than A1 coordinates.
+    // Resolve it from the spreadsheet before parseRange turns an uppercase name such as `ZZ`
+    // into column 702, or rejects a lowercase title such as `foo`. A cell-shaped reference
+    // such as `B2` stays a cell reference on the target worksheet: quoting is required to
+    // select a worksheet whose title looks like a cell.
+    const cellShaped = options.range ? /^\$?[A-Za-z]+\$?\d+$/.test(options.range) : false;
+    const bareRange =
+      options.range &&
+      !cellShaped &&
+      !options.range.includes('!') &&
+      !options.range.includes(':') &&
+      !/^['\"]/.test(options.range)
+        ? options.range
+        : undefined;
+
+    // An explicit range that names neither a worksheet nor any cell, row or column (for
+    // example `!`) is not an omitted range: reject it before the grid resolver defaults to A1.
+    if (options.range && !rangeTitle && !bareRange) {
+      const parsedRange = parseRange(options.range);
+      const hasCoordinates = [parsedRange.minCol, parsedRange.maxCol, parsedRange.minRow, parsedRange.maxRow].some(
+        (value) => value !== undefined
+      );
+      if (!parsedRange.worksheetTitle && !hasCoordinates) throw new Error(`Invalid range "${options.range}"`);
+    }
+    // One metadata snapshot serves the named-range lookup, the sheet lookup and, for a
+    // sheet-less range, the choice of destination worksheet.
+    const snapshot: { spreadsheet?: sheets_v4.Schema$Spreadsheet } = {};
+    const loadSpreadsheet = async (): Promise<sheets_v4.Schema$Spreadsheet> => {
+      if (!snapshot.spreadsheet) snapshot.spreadsheet = await this.getSpreadsheet(spreadsheetId);
+      return snapshot.spreadsheet;
+    };
+    let namedRange: sheets_v4.Schema$GridRange | undefined;
+    let bareWorksheet: sheets_v4.Schema$Sheet | undefined;
+    if (bareRange) {
+      const spreadsheet = await loadSpreadsheet();
+      const wanted = bareRange.toLowerCase();
+      namedRange = (spreadsheet.namedRanges ?? []).find((item) => item.name?.toLowerCase() === wanted)?.range ?? undefined;
+      if (!namedRange) {
+        // A bare name that is not a named range may still be a worksheet title. Sheets reads
+        // it as the whole sheet, never as A1 coordinates: `FOO` is sheet FOO, not column 4461.
+        bareWorksheet = (spreadsheet.sheets ?? []).find((item) => (item.properties?.title ?? '').toLowerCase() === wanted);
+      }
+    }
+    if (!targetTitle && !namedRange && !bareWorksheet) throw new Error('Specify worksheetTitle');
     if (!Array.isArray(data) || !data.every(Array.isArray)) {
       throw new Error('Check "data" property - has to be supplied as nested array ([["1", "2"], ["3", "4"]])');
     }
-    // A job that writes "whatever came in today" and finds nothing succeeded on every quiet day
-    // before 2.3.0, so an empty array stays a success. It just no longer costs a request.
     if (!data.length) {
       warn('no rows to write, nothing was sent to the spreadsheet');
       return;
     }
 
+    if (namedRange) {
+      const sheetId = namedRange.sheetId;
+      if (sheetId === undefined || sheetId === null) throw new Error(`Named range "${bareRange}" has no sheet id`);
+      const sheet = (snapshot.spreadsheet?.sheets ?? []).find((item) => item.properties?.sheetId === sheetId);
+      if (!sheet) throw new Error(`Worksheet for named range "${bareRange}" not found`);
+      const startRowIndex = namedRange.startRowIndex ?? 0;
+      const startColumnIndex = namedRange.startColumnIndex ?? 0;
+      const { length: dataCols } = getLongestArray(data);
+      // The named range's explicit endpoints are the permitted write rectangle, so data that
+      // would reach past them is refused instead of widening the filter over other cells.
+      const requiredEndRow = startRowIndex + data.length;
+      const requiredEndCol = startColumnIndex + dataCols;
+      const explicitEndRow = namedRange.endRowIndex ?? undefined;
+      const explicitEndCol = namedRange.endColumnIndex ?? undefined;
+      if (
+        (explicitEndRow !== undefined && requiredEndRow > explicitEndRow) ||
+        (explicitEndCol !== undefined && requiredEndCol > explicitEndCol)
+      ) {
+        throw new Error(`data (${data.length}x${dataCols}) does not fit range ${bareRange}`);
+      }
+      const writeEndRow = explicitEndRow ?? requiredEndRow;
+      const writeEndCol = explicitEndCol ?? requiredEndCol;
+      // Grid capacity is sized separately from the write rectangle, so the grid still holds
+      // the whole named range even when the data covers only part of it.
+      await this.ensureGridSize(sheet, Math.max(writeEndRow, requiredEndRow), Math.max(writeEndCol, requiredEndCol), spreadsheetId);
+      if (namedTitle) this.worksheetTitle = namedTitle;
+      await this.sheets.spreadsheets.values.batchUpdateByDataFilter({
+        spreadsheetId: spreadsheetId || this.spreadsheetId,
+        requestBody: {
+          valueInputOption: options.valueInputOption || GoogleSheetCli.ValueInputOption.RAW,
+          data: [
+            {
+              dataFilter: {
+                gridRange: {
+                  sheetId,
+                  startRowIndex,
+                  endRowIndex: writeEndRow,
+                  startColumnIndex,
+                  endColumnIndex: writeEndCol,
+                },
+              },
+              values: data,
+            },
+          ],
+        },
+      }, VALUE_WRITE_RETRY);
+      return;
+    }
+    if (bareWorksheet) {
+      const sheetId = bareWorksheet.properties?.sheetId;
+      if (sheetId === undefined || sheetId === null) throw new Error(`Worksheet "${bareWorksheet.properties?.title}" has no sheet id`);
+      const sheetTitle = bareWorksheet.properties?.title ?? bareRange ?? '';
+      if (namedTitle && !sameTitle(sheetTitle, namedTitle)) {
+        warn(`range "${options.range}" targets worksheet "${sheetTitle}" but worksheetTitle is "${namedTitle}"; writing to "${sheetTitle}", as 2.2.x did`);
+      }
+      const { length: dataCols } = getLongestArray(data);
+      // A whole-sheet reference starts at A1, so the data rectangle is the write filter and
+      // the grid is grown to hold it, as values.update on a sheet title did.
+      await this.ensureGridSize(bareWorksheet, data.length, dataCols, spreadsheetId);
+      if (namedTitle) this.worksheetTitle = namedTitle;
+      await this.sheets.spreadsheets.values.batchUpdateByDataFilter({
+        spreadsheetId: spreadsheetId || this.spreadsheetId,
+        requestBody: {
+          valueInputOption: options.valueInputOption || GoogleSheetCli.ValueInputOption.RAW,
+          data: [
+            {
+              dataFilter: {
+                gridRange: {
+                  sheetId,
+                  startRowIndex: 0,
+                  endRowIndex: data.length,
+                  startColumnIndex: 0,
+                  endColumnIndex: dataCols,
+                },
+              },
+              values: data,
+            },
+          ],
+        },
+      }, VALUE_WRITE_RETRY);
+      return;
+    }
+    if (!targetTitle) throw new Error('Specify worksheetTitle');
     const { rows, cols } = requiredGrid(data, options);
     // Only size a grid the write is going to land in, and only read the one being sized. With an
     // unquoted range and no explicit title the call resolves to the remembered worksheet while
     // getRange sends the write to the range's, so growing here would add rows to a sheet nobody
     // asked about - and fetching it would fail a write that 2.2.0 completed, whenever the
     // remembered title has since been renamed away.
-    if (!rangeTitle || rangeTitle === targetTitle) {
-      const sheet = await this.getWorksheet(targetTitle, spreadsheetId);
+    let sheet: sheets_v4.Schema$Sheet | undefined;
+    if (!rangeTitle || sameTitle(rangeTitle, targetTitle)) {
+      // A range and worksheetTitle that agree only in case can spell the existing tab either
+      // way; resolve the range's title case-insensitively instead of requiring exact casing.
+      if (rangeTitle && rangeTitle !== targetTitle) {
+        sheet = this.worksheetFrom(await loadSpreadsheet(), rangeTitle, true);
+      } else {
+        sheet = await this.getWorksheet(targetTitle, spreadsheetId, snapshot);
+      }
       await this.ensureGridSize(sheet, rows, cols, spreadsheetId);
     }
+    // The write goes by sheet id, so resolve the worksheet the A1 range names. For an unquoted
+    // range that differs from the remembered title, that is the range's worksheet; the lookup
+    // above only sized the remembered one (and was skipped for this reason). A sheet-less range
+    // (for example "A1") targets the first worksheet, as values.update did.
+    let writeTitle = rangeTitle || targetTitle;
+    if (options.range && !rangeTitle) {
+      const { sheets: current = [] } = await loadSpreadsheet();
+      // Sheets resolves an unqualified A1 range against the first visible worksheet by tab index.
+      sheet = [...current]
+        .sort((a, b) => (a.properties?.index ?? 0) - (b.properties?.index ?? 0))
+        .find((item) => !item.properties?.hidden) ?? current[0];
+      writeTitle = sheet?.properties?.title || writeTitle;
+    } else if (!sheet) {
+      const remembered = this.worksheetTitle;
+      const spreadsheet = await loadSpreadsheet();
+      // An unquoted range title follows Sheets' case-insensitive title matching.
+      sheet = this.worksheetFrom(spreadsheet, rangeTitle || targetTitle, Boolean(rangeTitle));
+      // Looking up the range's sheet must not adopt it as the remembered default.
+      this.worksheetTitle = remembered;
+    }
 
-    const range = getRange(options);
-    await this.sheets.spreadsheets.values.update({
+    const sheetId = sheet?.properties?.sheetId;
+    if (sheetId === undefined || sheetId === null) throw new Error(`Worksheet "${writeTitle}" has no sheet id`);
+    const gridRange = gridRangeFor(data, options, sheetId);
+    await this.sheets.spreadsheets.values.batchUpdateByDataFilter({
       spreadsheetId: spreadsheetId || this.spreadsheetId,
-      valueInputOption: options.valueInputOption || GoogleSheetCli.ValueInputOption.RAW,
-      range,
       requestBody: {
-        values: data,
+        valueInputOption: options.valueInputOption || GoogleSheetCli.ValueInputOption.RAW,
+        data: [
+          {
+            dataFilter: { gridRange },
+            values: data,
+          },
+        ],
       },
-    });
+    }, VALUE_WRITE_RETRY);
   }
 
   /**
@@ -512,9 +730,9 @@ export default class GoogleSheet {
         await new Promise((resolve) => setTimeout(resolve, delay));
         const { sheets: current = [] } = await this.getSpreadsheet(spreadsheetId);
         const found = current.find((it) => it.properties?.sheetId === sheetId);
-        // The write that follows goes by title, so a sheet renamed during the wait would send it to
-        // whichever tab carries that title now.
-        if (!found || found.properties?.title !== sheet.properties?.title) throw error;
+        // The write that follows goes by sheet id, so a rename during the wait is safe; only a
+        // sheet that has gone away still fails.
+        if (!found) throw error;
         grid = found.properties?.gridProperties;
       }
     }

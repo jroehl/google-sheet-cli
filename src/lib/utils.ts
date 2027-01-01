@@ -2,8 +2,12 @@ import { GoogleSheetCli } from './google-sheet';
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
-/** one A1 cell reference, with an optional column part and an optional row part */
-const A1_CELL = /^\$?([A-Z]+)?\$?(\d+)?$/;
+/**
+ * One A1 cell reference: an optional column (with its own "$" marker) and an optional
+ * row (with its own "$" marker), or a row on its own. Each "$" must precede the part
+ * it marks, so a dangling "$" (such as "A$") is not a cell reference.
+ */
+const A1_CELL = /^(?:\$?([A-Z]+)(\$?)(\d+)?|\$?(\d+))$/;
 
 /**
  * Get the longest array of array of arrays
@@ -71,11 +75,20 @@ export const aToCol = (label: string): number => {
  */
 const parseA1Notation = (a1Notation: string): { col?: number; row?: number } => {
   const match = a1Notation.match(A1_CELL);
-  if (!match || (!match[1] && !match[2])) throw new Error(`Unparseable cell reference "${a1Notation}"`);
-  return {
+  // match[2] is the row's "$" marker and needs a row; match[4] is a row with no column.
+  if (!match || (match[2] && !match[3]) || (!match[1] && !match[4])) {
+    throw new Error(`Unparseable cell reference "${a1Notation}"`);
+  }
+  const row = match[3] || match[4];
+  const parsed = {
     col: match[1] ? aToCol(match[1]) : undefined,
-    row: match[2] ? parseInt(match[2], 10) : undefined,
+    row: row ? parseInt(row, 10) : undefined,
   };
+  // Row zero is not a cell coordinate: reject it instead of treating the falsy zero as omitted.
+  if (parsed.row !== undefined && parsed.row < 1) {
+    throw new Error(`Unparseable cell reference "${a1Notation}"`);
+  }
+  return parsed;
 };
 
 /**
@@ -143,9 +156,13 @@ export const parseRange = (range: string): Pick<GoogleSheetCli.QueryOptions, 'ma
   if (!a1Notation) return { worksheetTitle: worksheetTitle || undefined };
 
   try {
-    const [from, to] = a1Notation.split(':');
+    const segments = a1Notation.split(':');
+    // Only one colon is allowed in an A1 range; surplus segments must not be
+    // silently ignored and turned into a narrower write rectangle.
+    if (segments.length > 2) throw new Error(`Invalid range "${range}"`);
+    const [from, to] = segments;
     const start = parseA1Notation(from);
-    const end = a1Notation.includes(':') ? parseA1Notation(to) : undefined;
+    const end = segments.length === 2 ? parseA1Notation(to) : undefined;
 
     return {
       maxCol: end ? end.col : start.col,
@@ -186,6 +203,51 @@ export const getRange = (options: GoogleSheetCli.QueryOptions = {}): string => {
  * @param {GoogleSheetCli.QueryOptions} [options={}]
  * @returns {{ rows: number; cols: number }}
  */
+/**
+ * Turn the range rules into a GridRange addressed by sheet id. The grid range covers the
+ * supplied data and any explicit bounds, using the same start and end rules as `getRange`
+ * and `requiredGrid`.
+ *
+ * @param {GoogleSheetCli.RawData} data
+ * @param {GoogleSheetCli.QueryOptions} options
+ * @param {number} sheetId
+ * @returns {{ sheetId: number; startRowIndex: number; endRowIndex: number; startColumnIndex: number; endColumnIndex: number }}
+ */
+export const gridRangeFor = (data: GoogleSheetCli.RawData, options: GoogleSheetCli.QueryOptions, sheetId: number): { sheetId: number; startRowIndex: number; endRowIndex: number; startColumnIndex: number; endColumnIndex: number } => {
+  const parsed = options.range ? parseRange(options.range) : {};
+  // An explicit range that names neither a worksheet nor any cell, row or column is not an
+  // omitted range: reject it instead of treating it like the default top-left cell.
+  const hasCoordinates = [parsed.minCol, parsed.maxCol, parsed.minRow, parsed.maxRow].some((value) => value !== undefined);
+  if (options.range && !parsed.worksheetTitle && !hasCoordinates) {
+    throw new Error(`Invalid range "${options.range}"`);
+  }
+  // An explicit range ignores options.minRow/minCol, as getRange does. Its
+  // omitted start dimension defaults to 1 rather than borrowing those options.
+  const startRow = options.range ? (parsed.minRow || 1) : (options.minRow || 1);
+  const startCol = options.range ? (parsed.minCol || 1) : (options.minCol || 1);
+  const { length: dataCols } = getLongestArray(data);
+
+  let endRow: number;
+  let endCol: number;
+  if (options.range) {
+    const bounded = splitRange(options.range).a1Notation.includes(':');
+    endRow = (bounded && parsed.maxRow) || startRow + data.length - 1;
+    endCol = (bounded && parsed.maxCol) || startCol + dataCols - 1;
+  } else {
+    // maxRow/maxCol are permitted write bounds, not just grid capacity: keep
+    // them as the filter endpoint so oversized data is still refused.
+    endRow = options.maxRow || startRow + data.length - 1;
+    endCol = options.maxCol || startCol + dataCols - 1;
+  }
+  return {
+    sheetId,
+    startRowIndex: startRow - 1,
+    endRowIndex: endRow,
+    startColumnIndex: startCol - 1,
+    endColumnIndex: endCol,
+  };
+};
+
 export const requiredGrid = (data: GoogleSheetCli.RawData, options: GoogleSheetCli.QueryOptions = {}): { rows: number; cols: number } => {
   if (!Array.isArray(data) || !data.length || !data.every(Array.isArray)) {
     throw new Error('data has to be a non-empty array of rows');

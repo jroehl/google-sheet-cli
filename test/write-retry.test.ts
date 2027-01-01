@@ -63,7 +63,7 @@ describe('write retries (#467)', () => {
   const attempts = (): string[] =>
     fake.requests
       .filter((it) => it.url.includes('/v4/spreadsheets'))
-      .map((it) => `${it.method} ${it.url.includes(':batchUpdate') ? 'batchUpdate' : it.method === 'POST' ? 'create' : 'call'}`);
+      .map((it) => `${it.method} ${it.url.includes('/values:batchUpdateByDataFilter') ? 'values' : /:batchUpdate(?:\?|$)/.test(it.url) ? 'batchUpdate' : it.method === 'POST' ? 'create' : 'call'}`);
   const sheetTitles = (): string[] => [...(fake.spreadsheets.get(SPREADSHEET_ID)?.sheets ?? [])].map((it) => it.title);
 
   before(() => fake.install());
@@ -74,6 +74,39 @@ describe('write retries (#467)', () => {
     fake.addSpreadsheet(SPREADSHEET_ID, 'Retry spreadsheet', [{ title: SHEET, rowCount: 10, columnCount: 5 }]);
     gsheet = new GoogleSheet(SPREADSHEET_ID);
     await gsheet.authorize(fake.credentials);
+  });
+
+  it('replays a values write when batchUpdateByDataFilter gets a 503', async () => {
+    fake.failRequests(1, { path: /\/values:batchUpdateByDataFilter$/, status: 503 });
+
+    const { error, delays } = await run(() => gsheet.updateData([['kept']], { worksheetTitle: SHEET, minRow: 1, minCol: 1 }));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(fake.cell(SPREADSHEET_ID, SHEET, 'A1')).to.equal('kept');
+    expect(attempts()).to.deep.equal(['GET call', 'POST values', 'POST values']);
+    expect(delays).to.deep.equal([1000]);
+  });
+
+  it('replays a values write that got no response, since replacing the same cells is idempotent', async () => {
+    fake.failRequests(1, { path: /\/values:batchUpdateByDataFilter$/, status: 0 });
+
+    const { error, delays } = await run(() => gsheet.updateData([['kept']], { worksheetTitle: SHEET, minRow: 1, minCol: 1 }));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(fake.cell(SPREADSHEET_ID, SHEET, 'A1')).to.equal('kept');
+    expect(attempts()).to.deep.equal(['GET call', 'POST values', 'POST values']);
+    expect(delays).to.deep.equal([1000]);
+  });
+
+  it('replays a values write answered with 408, like the PUT it replaced', async () => {
+    fake.failRequests(1, { path: /\/values:batchUpdateByDataFilter$/, status: 408 });
+
+    const { error, delays } = await run(() => gsheet.updateData([['kept']], { worksheetTitle: SHEET, minRow: 1, minCol: 1 }));
+
+    expect(error, error?.message).to.equal(undefined);
+    expect(fake.cell(SPREADSHEET_ID, SHEET, 'A1')).to.equal('kept');
+    expect(attempts()).to.deep.equal(['GET call', 'POST values', 'POST values']);
+    expect(delays).to.deep.equal([1000]);
   });
 
   it('adds a worksheet when the first batchUpdate gets a 503, the failure from the release run', async () => {
@@ -118,7 +151,7 @@ describe('write retries (#467)', () => {
     expect(error, error?.message).to.equal(undefined);
     expect(fake.cell(SPREADSHEET_ID, SHEET, 'A12')).to.equal('past the grid');
     // the grid is read back before the sizing is sent again
-    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'GET call', 'POST batchUpdate', 'PUT call']);
+    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'GET call', 'POST batchUpdate', 'POST values']);
     expect(fake.worksheet(SPREADSHEET_ID, SHEET).rowCount).to.equal(12);
   });
 
@@ -129,7 +162,7 @@ describe('write retries (#467)', () => {
 
     expect(error, error?.message).to.equal(undefined);
     expect(fake.cell(SPREADSHEET_ID, SHEET, 'A12')).to.equal('past the grid');
-    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'POST batchUpdate', 'PUT call']);
+    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'POST batchUpdate', 'POST values']);
     expect(delays).to.deep.equal([3000]);
   });
 
@@ -141,7 +174,7 @@ describe('write retries (#467)', () => {
     expect(error).to.be.instanceOf(Error);
     expect(error.status).to.equal(503);
     expect(attempts().filter((it) => it === 'POST batchUpdate')).to.have.length(4);
-    expect(attempts()).to.not.include('PUT call');
+    expect(attempts()).to.not.include('POST values');
     expect(delays).to.deep.equal([1000, 2000, 12000]);
   });
 
@@ -279,7 +312,7 @@ describe('write retries (#467)', () => {
   it('sends its own sheet id with the add', async () => {
     const { value } = await run(() => gsheet.addWorksheet('Added'));
 
-    const sent = fake.requests.filter((it) => it.url.includes(':batchUpdate'))[0].body;
+    const sent = fake.requests.filter((it) => it.url.endsWith(':batchUpdate'))[0].body;
     const id = sent.requests[0].addSheet.properties.sheetId;
     expect(id).to.be.a('number').and.to.be.greaterThan(0);
     expect(value.properties.sheetId).to.equal(id);
@@ -317,8 +350,8 @@ describe('write retries (#467)', () => {
     expect(delays).to.deep.equal([1000, 12000]);
   });
 
-  it('does not write after a 503 when the sized sheet was renamed during the wait', async () => {
-    // the write goes by title, which now names a different tab
+  it('writes to the original sheet after a 503 when the sized sheet was renamed during the wait', async () => {
+    // the write goes by sheet id, so the new title naming a different tab does not redirect it
     fake.failRequests(1, { path: BATCH_UPDATE, status: 503, apply: true });
     const read = gsheet.getSpreadsheet.bind(gsheet);
     let reads = 0;
@@ -329,9 +362,9 @@ describe('write retries (#467)', () => {
 
     const { error } = await run(() => gsheet.updateData([['past the grid']], { worksheetTitle: SHEET, minRow: 12, minCol: 1 }));
 
-    expect(error).to.be.instanceOf(Error);
-    expect(error.status).to.equal(503);
-    expect(attempts()).to.not.include('PUT call');
+    expect(error, error?.message).to.equal(undefined);
+    expect(fake.cell(SPREADSHEET_ID, 'Moved', 'A12')).to.equal('past the grid');
+    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'GET call', 'POST values']);
   });
 
   it('does not report a real name clash as success after a 503 that was not applied', async () => {
@@ -394,7 +427,7 @@ describe('write retries (#467)', () => {
     expect(error, error?.message).to.equal(undefined);
     expect(fake.cell(SPREADSHEET_ID, SHEET, 'A12')).to.equal('past the grid');
     expect(fake.worksheet(SPREADSHEET_ID, SHEET).rowCount).to.equal(12);
-    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'GET call', 'PUT call']);
+    expect(attempts()).to.deep.equal(['GET call', 'POST batchUpdate', 'GET call', 'POST values']);
   });
 
   it('still fails a grid sizing refused after a 503 that did not grow the grid', async () => {
@@ -406,7 +439,7 @@ describe('write retries (#467)', () => {
     expect(error).to.be.instanceOf(Error);
     expect(error.status).to.equal(400);
     expect(fake.cell(SPREADSHEET_ID, SHEET, 'A12')).to.equal('');
-    expect(attempts()).to.not.include('PUT call');
+    expect(attempts()).to.not.include('POST values');
   });
 
   it('renames a worksheet when google applied the rename and then answered 500', async () => {
