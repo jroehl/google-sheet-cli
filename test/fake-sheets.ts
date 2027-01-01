@@ -211,6 +211,57 @@ const formatRange = (title: string, startRow: number, startCol: number, endRow?:
   return `${named}!${start}:${colToLetter(endCol as number)}${endRow}`;
 };
 
+/**
+ * What Google answers when the backend is briefly down, the error a release run died on (#467):
+ * "The service is currently unavailable." with HTTP 503 and status `UNAVAILABLE`.
+ *
+ * @param {number} status
+ * @returns {FakeResponse}
+ */
+const serverError = (status: number): FakeResponse => ({
+  status,
+  body: {
+    error: {
+      code: status,
+      message: status === 503 ? 'The service is currently unavailable.' : 'Internal error encountered.',
+      status: status === 503 ? 'UNAVAILABLE' : 'INTERNAL',
+    },
+  },
+});
+
+/** Marks a request the fake drops without any answer, the way a reset connection looks */
+const DROPPED: FakeResponse = { status: 0, body: null };
+
+/** A failure `failRequests` set up: which requests it hits, what they get, and how often */
+interface InjectedFailure {
+  method: string;
+  path: RegExp;
+  /** an HTTP status, or 0 to drop the connection with no response at all */
+  status: number;
+  /** carry the request out before failing it, as a backend does that commits and then errors */
+  apply: boolean;
+  timesLeft: number;
+}
+
+/**
+ * The rejection Google sends once a per-minute quota is spent. The wording is the one the live
+ * suite reported on 2026-09-07; the 429 and `RESOURCE_EXHAUSTED` are what the API documents for
+ * it (https://developers.google.com/workspace/sheets/api/limits). `error.message` is what the
+ * client turns into the error a caller sees, so a test asserting on the message is asserting on
+ * Google's.
+ */
+const QUOTA_REJECTION: FakeResponse = {
+  status: 429,
+  body: {
+    error: {
+      code: 429,
+      message:
+        "Quota exceeded for quota metric 'Read requests' and limit 'Read requests per minute per user' of service 'sheets.googleapis.com' for consumer 'project_number:000000000000'.",
+      status: 'RESOURCE_EXHAUSTED',
+    },
+  },
+};
+
 export class FakeSheets {
   readonly spreadsheets = new Map<string, FakeSpreadsheet>();
   readonly requests: RecordedRequest[] = [];
@@ -218,6 +269,8 @@ export class FakeSheets {
 
   private nextSheetId = 100;
   private nextSpreadsheetId = 1;
+  private quotaRejectionsLeft = 0;
+  private failures: InjectedFailure[] = [];
   private originalHttpsRequest?: Function;
   private originalHttpRequest?: Function;
 
@@ -268,6 +321,43 @@ export class FakeSheets {
   reset(): void {
     this.spreadsheets.clear();
     this.requests.length = 0;
+    this.quotaRejectionsLeft = 0;
+    this.failures = [];
+  }
+
+  /**
+   * Answer the next `times` Sheets requests that match `method` and `path` with a server error,
+   * and serve the real handler again after that. Matching on the request rather than taking the
+   * next one of any kind matters for the writes that look the worksheet up first: a failure
+   * consumed by that GET would pass a test of the POST's retry whether it retried or not.
+   *
+   * A `status` of 0 drops the connection instead of answering, so the client gets no response.
+   * `apply` carries the request out before answering with the error, which is the one case a
+   * retried write can go wrong in: the backend committed, the client never heard.
+   *
+   * @param {number} times
+   * @param {{ method?: string; path: RegExp; status?: number; apply?: boolean }} match
+   * @returns {void}
+   * @memberof FakeSheets
+   */
+  failRequests(times: number, { method = 'POST', path, status = 503, apply = false }: { method?: string; path: RegExp; status?: number; apply?: boolean }): void {
+    this.failures.push({ method: method.toUpperCase(), path, status, apply, timesLeft: times });
+  }
+
+  /**
+   * Answer the next `times` Sheets requests with the rejection Google sends once a per-minute
+   * quota is spent - HTTP 429, status `RESOURCE_EXHAUSTED` - and serve the real handler again
+   * after that. `Infinity` is a bucket that never refills.
+   *
+   * The token endpoint is deliberately left alone: a client that cannot authorize would never
+   * reach the call under test.
+   *
+   * @param {number} [times=1]
+   * @returns {void}
+   * @memberof FakeSheets
+   */
+  rejectWithQuota(times = 1): void {
+    this.quotaRejectionsLeft = times;
   }
 
   /**
@@ -388,6 +478,12 @@ export class FakeSheets {
       } catch (error) {
         answer = { status: 500, body: { error: { code: 500, message: (error as Error).message, status: 'INTERNAL' } } };
       }
+      if (answer === DROPPED) {
+        const reset: any = new Error('socket hang up');
+        reset.code = 'ECONNRESET';
+        req.emit('error', reset);
+        return;
+      }
       const payload = Buffer.from(JSON.stringify(answer.body), 'utf8');
       const res: any = new PassThrough();
       res.statusCode = answer.status;
@@ -426,8 +522,34 @@ export class FakeSheets {
       return { status: 404, body: { error: { code: 404, message: `Unexpected host ${parsed.hostname}`, status: 'NOT_FOUND' } } };
     }
 
+    if (this.quotaRejectionsLeft > 0) {
+      this.quotaRejectionsLeft--;
+      return QUOTA_REJECTION;
+    }
+
     const path = decodeURIComponent(parsed.pathname);
 
+    const failure = this.failures.find((it) => it.timesLeft > 0 && it.method === method && it.path.test(path));
+    if (failure) {
+      failure.timesLeft--;
+      if (failure.apply) this.route(method, path, body, parsed);
+      return failure.status === 0 ? DROPPED : serverError(failure.status);
+    }
+
+    return this.route(method, path, body, parsed);
+  }
+
+  /**
+   * Answer one Sheets request out of the in-memory state
+   *
+   * @param {string} method
+   * @param {string} path
+   * @param {*} body
+   * @param {URL} parsed
+   * @returns {FakeResponse}
+   * @memberof FakeSheets
+   */
+  private route(method: string, path: string, body: any, parsed: URL): FakeResponse {
     if (method === 'POST' && path === '/v4/spreadsheets') return this.createSpreadsheet(body);
 
     const batch = path.match(/^\/v4\/spreadsheets\/([^/]+):batchUpdate$/);
@@ -480,8 +602,12 @@ export class FakeSheets {
         if (spreadsheet.sheets.some((s) => s.title === title)) {
           return this.badRequest(`Invalid requests[0].addSheet: A sheet with the name "${title}" already exists. Please enter another name.`);
         }
+        const requestedId = request.addSheet.properties?.sheetId;
+        if (requestedId !== undefined && spreadsheet.sheets.some((s) => s.sheetId === requestedId)) {
+          return this.badRequest(`Invalid requests[0].addSheet: Sheet with id ${requestedId} already exists.`);
+        }
         const sheet: FakeWorksheet = {
-          sheetId: this.nextSheetId++,
+          sheetId: requestedId ?? this.nextSheetId++,
           title,
           index: spreadsheet.sheets.length,
           rowCount: request.addSheet.properties?.gridProperties?.rowCount ?? 1000,
